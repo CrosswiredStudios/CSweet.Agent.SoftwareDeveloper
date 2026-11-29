@@ -32,7 +32,7 @@ internal sealed partial class AssignedDevelopmentService(
                 new WorkItemReference(assignment.BoardId, assignment.TaskItemId), cancellationToken);
             if (item.Delivery?.DeliveryKind == "Artifact")
                 return await ArtifactTaskDelivery.ExecuteAsync(assignment, item, context,
-                    await _chatClients.CreateAsync(context, cancellationToken), cancellationToken);
+                    await _chatClients.CreateAsync(context, cancellationToken, ModelCallKinds.ArtifactDelivery), cancellationToken);
             if (item.Development is null)
                 throw new InvalidOperationException("The development stage requires a software development brief.");
             var output = await ExecuteAssignedTicketAsync(
@@ -196,6 +196,7 @@ internal sealed partial class AssignedDevelopmentService(
         var maxOutputTokens = _settings.GetInt32(
             "maxOutputTokens",
             SoftwareDeveloperHarness.DefaultOutputTokens);
+        var contextBudget = new ContextBudget(maxContextWindowTokens - maxOutputTokens);
         await using var shell = SoftwareDeveloperHarness.CreateShell(workspacePath);
         var progress = new WorkspaceProgress(item.Id, context.ReportProgressAsync, _logger, workspacePath: workspacePath);
         var sizing = new WorkspaceResourceSizing(workspace, assignmentRevision, context, progress.Validations);
@@ -205,7 +206,7 @@ internal sealed partial class AssignedDevelopmentService(
         await sizing.BeforeCommandAsync("build", cancellationToken);
         var browserRuntime = BrowserSmokeCheck.Required(item) || BrowserScenarioCheck.Required(item)
             ? await BrowserSmokeCheck.ProbeRuntimeAsync(workspacePath, shell, cancellationToken) : null;
-        using var chatClient = await _chatClients.CreateAsync(context, cancellationToken);
+        using var chatClient = await _chatClients.CreateAsync(context, cancellationToken, ModelCallKinds.Implementation);
         var workflow = await DevelopmentWorkflow.LoadAsync(workspacePath,
             $"development/execution/{workspace.WorkspaceId:N}/{assignmentRevision}/{item.PlanningRevision}", item.Id, context, cancellationToken);
         workflow.BindAttempt(operationId);
@@ -219,7 +220,8 @@ internal sealed partial class AssignedDevelopmentService(
                 shell,
                 _settings.GetString("customInstructions"),
                 maxContextWindowTokens,
-                maxOutputTokens);
+                maxOutputTokens,
+                contextBudget);
         harnessOptions.ChatOptions!.Tools = [progress.ShellTool(shell), progress.ShellBatchTool(shell,
             token => context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, token,
                 resumeSummary: progress.Validations.Summary(workspacePath))), sizing.Tool(shell)];
@@ -260,7 +262,8 @@ internal sealed partial class AssignedDevelopmentService(
                 workspacePath,
                 cancellationToken, token => context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, token,
                     resumeSummary: progress.Validations.Summary(workspacePath)),
-                () => discussion.Pending is not null, shell, workflow, verifyOnEntry: managerDirections.Count == 0);
+                () => discussion.Pending is not null, shell, workflow, verifyOnEntry: managerDirections.Count == 0,
+                contextBudget: contextBudget);
         }
         catch (Exception error) when (error is not OperationCanceledException && discussion.Pending is not null)
         {
@@ -278,13 +281,14 @@ internal sealed partial class AssignedDevelopmentService(
             await context.Platform.Git.UploadAsync(workspace, assignmentRevision, token);
             // Retain files and execution receipts, not the failed attempt's expanding tool transcript.
             var repairSession = await harness.CreateSessionAsync(token);
+            ModelCallPhase.Set(ModelCallKinds.Repair);
             await SoftwareDeveloperHarness.RunImplementationAsync(harness, repairSession,
                 BuildAssignmentPrompt(operationId, item, assignmentRevision, technicalGuidance, dependencyPlans,
                     reviewFeedback, managerDirections, discussion.CurrentThread) +
                 "\nThe completion checks failed verification. Repair only the failed check or underlying defect; retain passing checks and all acceptance criteria. Do not expand the ticket into unrelated policy or fixture suites. " +
                 WorkspaceValidation.Guidance + "\n" + DevelopmentDiagnostics.FailedValidationSummary(failed),
                 workspacePath, token, ct => context.Platform.Git.UploadAsync(workspace, assignmentRevision, ct),
-                () => discussion.Pending is not null, shell, workflow);
+                () => discussion.Pending is not null, shell, workflow, contextBudget: contextBudget);
             if (discussion.Pending is { } waiting) throw new TicketResponseRequiredException(waiting);
             return await ReadCheckpointedOutcomeAsync(workspacePath,
                 ct => context.Platform.Git.UploadAsync(workspace, assignmentRevision, ct), token, hasRuntimeChecks);

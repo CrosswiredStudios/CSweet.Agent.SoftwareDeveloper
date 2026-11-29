@@ -13,7 +13,7 @@ internal sealed class DevelopmentCoordinationService(ProjectIntakeService projec
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (await ProductionEstimation.TryHandleAsync(request,context,ct=>clients.CreateAsync(context,ct),cancellationToken) is { } estimateResult) return estimateResult;
+        if (await ProductionEstimation.TryHandleAsync(request,context,ct=>clients.CreateAsync(context,ct,ModelCallKinds.Estimate),cancellationToken) is { } estimateResult) return estimateResult;
         if (request.SourceKind == "ProjectIntake")
         {
             var artifact = request.Transcript.Select(x => x.Artifact).FirstOrDefault(x => x?.Type == "project-manager-assistance.v1");

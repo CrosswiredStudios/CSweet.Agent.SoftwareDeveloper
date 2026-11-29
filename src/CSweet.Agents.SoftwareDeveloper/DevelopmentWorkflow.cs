@@ -120,7 +120,7 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
                 PeakToolIteration = Math.Max(Budget.PeakToolIteration, invocation.Iteration + 1) };
             var name = invocation.Function.Name;
             var workspace = name.StartsWith("file_access_", StringComparison.Ordinal) || name is "execute_workspace_command" or "execute_workspace_commands";
-            var inspection = name is "file_access_read" or "file_access_ls" or "file_access_grep";
+            var inspection = name is "file_access_read" or "file_access_read_lines" or "file_access_ls" or "file_access_grep";
             if (workspace && !inspection && Plan is null)
             {
                 // A plan protects edits; initial inspection is allowed. Never turn several calls

@@ -59,6 +59,31 @@ public sealed class WorkspaceProgressTests
         public override ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
+    [Theory]
+    [InlineData("npm run verify:visual-loop", true)]
+    [InlineData("pnpm run check:types", true)]
+    [InlineData("yarn run verify", true)]
+    [InlineData("npm ci", true)]
+    [InlineData("npm run verify -- --token private-value", false)]
+    [InlineData("npm run verify; echo private-value", false)]
+    public async Task Workspace_progress_provides_a_digest_and_a_safe_local_script_name(string command, bool visible)
+    {
+        var reports = new List<JsonElement>();
+        var progress = new WorkspaceProgress(Guid.NewGuid(), (value, _) =>
+        {
+            reports.Add(JsonSerializer.SerializeToElement(value));
+            return Task.CompletedTask;
+        }, NullLogger.Instance);
+        await using var shell = new BoundedWorkspaceShell(new BatchExecutor((_, _) => 0), TimeSpan.FromSeconds(1));
+        await progress.RunShellAsync(shell, command, default);
+
+        var started = reports[0];
+        var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(command)));
+        Assert.Equal(digest, started.GetProperty("commandDigest").GetString());
+        Assert.Equal(visible ? command : null, started.GetProperty("scriptCommand").GetString());
+        Assert.DoesNotContain("private-value", JsonSerializer.Serialize(reports));
+    }
+
     [Fact]
     public async Task Policy_denial_is_actionable_tool_data_without_execution_or_validation_receipts()
     {
@@ -107,6 +132,39 @@ public sealed class WorkspaceProgressTests
             Assert.Contains("reporting limit reached", reports[^1].GetProperty("message").GetString());
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task Completed_commands_report_duration_and_output_size_without_the_output()
+    {
+        var reports = new List<JsonElement>();
+        var progress = new WorkspaceProgress(Guid.NewGuid(), (value, _) =>
+        { reports.Add(JsonSerializer.SerializeToElement(value)); return Task.CompletedTask; }, NullLogger.Instance);
+        await using var shell = new BoundedWorkspaceShell(new BatchExecutor((_, _) => 0), TimeSpan.FromSeconds(1));
+        var output = await progress.RunShellAsync(shell, "npm test", default);
+        Assert.Equal(2, reports.Count);
+        Assert.Equal(JsonValueKind.Null, reports[0].GetProperty("durationMs").ValueKind);
+        Assert.True(reports[1].GetProperty("durationMs").GetInt64() >= 0);
+        Assert.Equal(output.Length, reports[1].GetProperty("outputCharacters").GetInt32());
+        Assert.Matches(@"^Tests succeeded \(exit 0\) in \d+ ms · operation 1;", reports[1].GetProperty("message").GetString());
+        Assert.DoesNotContain(output, JsonSerializer.Serialize(reports));
+    }
+
+    [Theory]
+    [InlineData(0, "0 ms")]
+    [InlineData(999, "999 ms")]
+    [InlineData(12_345, "12.3 s")]
+    [InlineData(125_400, "2 min 5 s")]
+    public void Durations_read_naturally(long milliseconds, string expected) =>
+        Assert.Equal(expected, WorkspaceProgress.FormatDuration(milliseconds));
+
+    [Fact]
+    public void Output_size_counts_what_the_model_receives()
+    {
+        Assert.Equal(5, WorkspaceProgress.OutputCharacters("hello"));
+        Assert.Equal(7, WorkspaceProgress.OutputCharacters(JsonSerializer.SerializeToElement("hello")));
+        Assert.Equal(2, WorkspaceProgress.OutputCharacters(new TextContent("hi")));
+        Assert.Null(WorkspaceProgress.OutputCharacters(null));
     }
 
     [Fact]

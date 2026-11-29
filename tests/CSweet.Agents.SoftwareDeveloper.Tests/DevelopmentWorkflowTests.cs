@@ -41,6 +41,18 @@ public sealed class DevelopmentWorkflowTests
     }
 
     [Fact]
+    public async Task Line_range_reads_are_inspection_before_a_plan()
+    {
+        using var workspace = new TemporaryWorkspace();
+        var workflow = new DevelopmentWorkflow(workspace.Root);
+        using var client = new ScriptClient([Call("file_access_read_lines", ("fileName", "source.txt"), ("startLine", 1)),
+            Plan(), Write(".csweet/outcome.json", "{}")]);
+        await RunAsync(workspace.Root, workflow, client);
+        var read = Assert.Single(client.Results, result => result.Contains("original", StringComparison.Ordinal));
+        Assert.DoesNotContain("No edit/command ran", read, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Productive_windows_continue_without_a_wall_clock_or_total_operation_deadline()
     {
         using var workspace = new TemporaryWorkspace();
@@ -352,6 +364,8 @@ public sealed class DevelopmentWorkflowTests
         internal string InitialContext = "";
         internal bool ProgressResumed;
         internal List<string> Functions { get; } = [];
+        internal List<string> Results { get; } = [];
+        private readonly HashSet<string> _seenResults = [];
         public object? GetService(Type serviceType, object? serviceKey = null) => null;
         public void Dispose() { }
         public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
@@ -364,6 +378,8 @@ public sealed class DevelopmentWorkflowTests
             if (Calls == 0) InitialContext = string.Join("\n", messages.Select(m => m.Text));
             Calls++;
             var results = messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>().Select(r => r.CallId).ToHashSet();
+            foreach (var result in messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>())
+                if (_seenResults.Add(result.CallId)) Results.Add(result.Result?.ToString() ?? "");
             if (_pending && script.Skip(_index).Take(_pendingCount).All(call => results.Contains(call.CallId)))
             { _index += _pendingCount; _pending = false; }
             if (_index >= script.Length) { yield return new(ChatRole.Assistant, "Complete"); yield break; }

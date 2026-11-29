@@ -118,17 +118,18 @@ internal sealed partial class PersonalDevelopmentService
                 var sizing = new WorkspaceResourceSizing(workspace, 1, context, progress.Validations);
                 shell.BeforeCommand = sizing.BeforeCommandAsync;
                 await sizing.BeforeCommandAsync("build", ct);
-                using var client = await _chatClients.CreateAsync(context, ct);
+                using var client = await _chatClients.CreateAsync(context, ct, ModelCallKinds.Implementation);
                 var workflow = await DevelopmentWorkflow.LoadAsync(root,
                     $"development/execution/{workspace.WorkspaceId:N}/{planTask?.Id ?? item.Id:N}/{planTask?.Revision ?? 0}", item.Id, context, ct);
                 shell.AfterCommand = workflow.ObserveCommandAsync;
                 workflow.VerifyPlannedSteps = (execution, focused, token) => PlannedVerification.RunAsync(execution, root, progress, shell,
                     ct => context.Platform.Git.UploadCheckpointAsync(workspace, 1, ct,
                         resumeSummary: progress.Validations.Summary(root)), token, focused);
+                var contextWindow = _settings.GetInt32("maxContextWindowTokens", SoftwareDeveloperHarness.DefaultContextWindowTokens);
+                var outputBudget = _settings.GetInt32("maxOutputTokens", SoftwareDeveloperHarness.DefaultOutputTokens);
+                var contextBudget = new ContextBudget(contextWindow - outputBudget);
                 var options = SoftwareDeveloperHarness.CreateOptions(context.Identity?.DisplayName ?? "Daniel Kim", root, shell,
-                    _settings.GetString("customInstructions"),
-                    _settings.GetInt32("maxContextWindowTokens", SoftwareDeveloperHarness.DefaultContextWindowTokens),
-                    _settings.GetInt32("maxOutputTokens", SoftwareDeveloperHarness.DefaultOutputTokens));
+                    _settings.GetString("customInstructions"), contextWindow, outputBudget, contextBudget);
                 options.ChatOptions!.Tools = [progress.ShellTool(shell), progress.ShellBatchTool(shell,
                     token => context.Platform.Git.UploadCheckpointAsync(workspace, 1, token,
                         resumeSummary: progress.Validations.Summary(root))), sizing.Tool(shell)];
@@ -171,7 +172,8 @@ For a negative-path test, make the enclosing validation command exit 0 when the 
 induced child-process failure as a failed validation when the enclosing test passed.
 Include README instructions and test coverage for the requested behavior. The platform handles deployment.
 {{WorkspaceValidation.Guidance}}
-""", root, ct, token => context.Platform.Git.UploadAsync(workspace, 1, token), shell: shell, workflow: workflow);
+""", root, ct, token => context.Platform.Git.UploadAsync(workspace, 1, token), shell: shell, workflow: workflow,
+                        contextBudget: contextBudget);
 
                     DevelopmentWorkspaceService.ValidateMetadataPath(root);
                     outcome = await ImplementationOutcomeReader.ReadAsync(root, ct);

@@ -128,7 +128,7 @@ internal sealed class DevelopmentIntakeService
     private async Task<IntakeDecision> DecideIntakeAsync(string message, IReadOnlyList<CommunicationMessage> history,
         Intake? pending, IReadOnlyList<PersonalTodoItem> projects, IReadOnlyList<PersonalTodoItem> scopes, IReadOnlyList<TaskReviewResult> reviews, AgentRuntimeContext context, CancellationToken ct)
     {
-        using var client = await _chatClients.CreateAsync(context, ct);
+        using var client = await _chatClients.CreateAsync(context, ct, ModelCallKinds.Intake);
         var prompt = """
 You are a software developer receiving a direct human chat request. Interpret ordinary requests to build,
 change, test or deploy software; do not limit support to example applications. Return ONLY JSON with:

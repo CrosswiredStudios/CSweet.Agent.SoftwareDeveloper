@@ -17,7 +17,7 @@ public sealed partial class SoftwareDeveloperAgent
 
     public override async Task HandleAttentionReviewAsync(AgentAttentionReviewContext review, AgentRuntimeContext context, CancellationToken ct)
     {
-        await TicketConversations.Discussion.RecoverAsync(context, token => new DevelopmentChatClientProvider(Settings, _llmClientFactory).CreateAsync(context, token), ct);
+        await TicketConversations.Discussion.RecoverAsync(context, token => new DevelopmentChatClientProvider(Settings, _llmClientFactory).CreateAsync(context, token, ModelCallKinds.Discussion), ct);
         foreach (var intake in await context.Platform.Projects.ListAsync(ct))
             await ResumeProjectIntakeAsync(intake, context, ct);
         var pending = await context.Platform.SourceControl.ListTaskReviewsAsync(ct);
@@ -35,7 +35,7 @@ public sealed partial class SoftwareDeveloperAgent
         if (message.EventType == TicketConversations.Discussion.Changed)
         {
             await TicketConversations.Discussion.HandleAsync(message, context,
-                ct => new DevelopmentChatClientProvider(Settings, _llmClientFactory).CreateAsync(context, ct), token);
+                ct => new DevelopmentChatClientProvider(Settings, _llmClientFactory).CreateAsync(context, ct, ModelCallKinds.Discussion), token);
             return;
         }
         if (message.EventType == ProjectIntakeCapabilities.Changed)

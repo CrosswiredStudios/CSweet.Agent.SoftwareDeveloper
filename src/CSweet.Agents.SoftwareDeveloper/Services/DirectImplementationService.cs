@@ -62,7 +62,7 @@ internal sealed class DirectImplementationService(
             var workspacePath = EnsureDirectWorkspacePath();
             await using var shell = SoftwareDeveloperHarness.CreateShell(workspacePath);
 
-            using var chatClient = await _chatClients.CreateAsync(context, cancellationToken);
+            using var chatClient = await _chatClients.CreateAsync(context, cancellationToken, ModelCallKinds.Implementation);
 
             AIAgent harness = chatClient.AsHarnessAgent(await CalendarHarness.ConfigureAsync(context, 
                 SoftwareDeveloperHarness.CreateOptions(

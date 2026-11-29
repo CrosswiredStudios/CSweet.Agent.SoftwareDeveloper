@@ -62,18 +62,81 @@ public sealed class DevelopmentEfficiencyTests
         Assert.Equal(after, history.IncludedTokenCount);
     }
 
-    [Fact]
-    public async Task Coding_history_compacts_before_the_provider_window_is_exhausted()
+    private static void AddInspections(CompactionMessageIndex history, int first, int count, int resultCharacters)
     {
-        var history = new CompactionMessageIndex([], null);
-        for (var index = 0; index < 14; index++)
+        for (var index = first; index < first + count; index++)
             history.AddGroup(CompactionGroupKind.ToolCall, [
                 new(ChatRole.Assistant, [new FunctionCallContent("call-" + index, "inspect", new Dictionary<string, object?>())]),
-                new(ChatRole.Tool, [new FunctionResultContent("call-" + index, new string('x', 14_000) + "retained-" + index)])], 0);
+                new(ChatRole.Tool, [new FunctionResultContent("call-" + index, new string('x', resultCharacters) + "retained-" + index)])], 0);
+    }
+
+    [Fact]
+    public async Task Coding_history_stays_whole_until_half_the_input_budget()
+    {
+        // The earlier fixed 32k-token trigger shortened this history under a 128k budget.
+        var history = new CompactionMessageIndex([], null);
+        AddInspections(history, 0, 14, 14_000);
         var before = history.IncludedTokenCount;
-        Assert.InRange(before, 24_001, 127_999);
+        Assert.InRange(before, 32_001, 63_999);
+        Assert.False(await DevelopmentEfficiency.ToolHistory(128_000).CompactAsync(history));
+        Assert.Equal(before, history.IncludedTokenCount);
+
+        AddInspections(history, 14, 6, 14_000);
+        Assert.True(history.IncludedTokenCount > 64_000);
         Assert.True(await DevelopmentEfficiency.ToolHistory(128_000).CompactAsync(history));
-        Assert.True(history.IncludedTokenCount < before);
+        Assert.InRange(history.IncludedTokenCount, 1, 64_000);
+        Assert.Equal(20, history.GetIncludedMessages().Count(message => message.Role == ChatRole.Assistant));
+    }
+
+    [Fact]
+    public async Task Oldest_tool_calls_are_dropped_near_the_budget_while_the_assignment_and_latest_work_stay()
+    {
+        const string assignment = "Implement the accepted ticket and keep review finding R1.1.";
+        var history = new CompactionMessageIndex([], null);
+        history.AddGroup(CompactionGroupKind.System, [new(ChatRole.System, "Never bypass reviews.")], null);
+        history.AddGroup(CompactionGroupKind.User, [new(ChatRole.User, assignment)], 0);
+        // Results below the shortening size, so only dropping whole calls can bring the history down.
+        AddInspections(history, 0, 150, 900);
+        Assert.True(history.IncludedTokenCount > 32_000);
+
+        Assert.True(await DevelopmentEfficiency.ToolHistory(40_000).CompactAsync(history)); // drop above 32k
+        Assert.InRange(history.IncludedTokenCount, 1, 32_000);
+        var retained = history.GetIncludedMessages();
+        Assert.Contains(retained, message => message.Role == ChatRole.User && message.Text == assignment);
+        Assert.Contains(retained, message => message.Role == ChatRole.System && message.Text == "Never bypass reviews.");
+        var calls = retained.SelectMany(message => message.Contents).OfType<FunctionCallContent>().Select(call => call.CallId).ToArray();
+        Assert.Equal(calls, retained.SelectMany(message => message.Contents).OfType<FunctionResultContent>().Select(result => result.CallId));
+        Assert.DoesNotContain("call-0", calls);
+        Assert.Equal("call-149", calls[^1]);
+    }
+
+    [Fact]
+    public void Context_budget_halves_after_an_overflow_down_to_a_floor()
+    {
+        var budget = new ContextBudget(128_000);
+        Assert.Equal(64_000, budget.ToolOutputTokens);
+        Assert.Equal(102_400, budget.EvictionTokens);
+        Assert.True(budget.Reduce());
+        Assert.Equal(64_000, budget.InputTokens);
+        Assert.True(budget.Reduce());
+        Assert.True(budget.Reduce());
+        Assert.True(budget.Reduce());
+        Assert.Equal(ContextBudget.MinimumInputTokens, budget.InputTokens);
+        Assert.False(budget.CanReduce);
+        Assert.False(budget.Reduce());
+    }
+
+    [Fact]
+    public async Task A_halved_budget_compacts_history_that_fit_before()
+    {
+        var budget = new ContextBudget(128_000);
+        var strategy = DevelopmentEfficiency.ToolHistory(budget);
+        var history = new CompactionMessageIndex([], null);
+        AddInspections(history, 0, 14, 14_000);
+        Assert.False(await strategy.CompactAsync(history));
+        Assert.True(budget.Reduce());
+        Assert.True(await strategy.CompactAsync(history));
+        Assert.InRange(history.IncludedTokenCount, 1, 32_000);
     }
 
     [Fact]

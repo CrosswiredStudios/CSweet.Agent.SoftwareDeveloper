@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Agents.AI;
@@ -26,25 +27,27 @@ internal sealed class WorkspaceProgress(Guid itemId, Func<object, CancellationTo
     {
         var label = context.Function.Name switch
         {
-            "file_access_read" => "Read file", "file_access_ls" => "List files", "file_access_grep" => "Search files",
+            "file_access_read" => "Read file", "file_access_read_lines" => "Read file lines", "file_access_ls" => "List files", "file_access_grep" => "Search files",
             "file_access_write" => "Write file", "file_access_replace" or "file_access_replace_lines" => "Update file",
             "file_access_delete" => "Delete file", _ => null
         };
         if (label is null) return await next(context, token);
         var operation = Interlocked.Increment(ref _operations);
         await PublishAsync(operation, label, "started", null, 1, token);
+        var started = Stopwatch.GetTimestamp();
         object? result;
         try { result = await next(context, token); }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch
         {
-            await PublishAsync(operation, label, "failed", null, 1, token);
+            await PublishAsync(operation, label, "failed", null, 1, token, durationMs: ElapsedMilliseconds(started));
             throw;
         }
         // File tools may return a diagnostic instead of throwing. A returned result is not a validation pass.
         if (label is "Write file" or "Update file" or "Delete file")
             Interlocked.Increment(ref _fileUpdates);
-        await PublishAsync(operation, label, "returned", null, 1, token);
+        await PublishAsync(operation, label, "returned", null, 1, token,
+            durationMs: ElapsedMilliseconds(started), outputCharacters: OutputCharacters(result));
         return result;
     }
 
@@ -100,38 +103,60 @@ internal sealed class WorkspaceProgress(Guid itemId, Func<object, CancellationTo
             "npm test" or "npm run test" => "Tests", "npm ci" => "Install dependencies",
             "npm run ci" => "Validation", _ => "Workspace command"
         };
-        // Only simple project script invocations can appear in recovery feedback. Other arguments
+        // Only simple local script invocations can appear in recovery feedback. Other arguments
         // (environment values, URLs and inline code in particular) stay out of ticket comments.
         var publicCommand = SafeScriptCommand(command) ? command : null;
         await PublishAsync(operation, label, "started", null, repeated, token, digest, publicCommand);
         ShellResult result;
         var source = workspacePath is null ? null : WorkspaceValidation.SourceFingerprint(workspacePath);
+        var started = Stopwatch.GetTimestamp();
         try { result = await shell.RunAsync(command, token); }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (WorkspaceCommandPolicyException error) when (!error.RecoveryExhausted)
         {
-            await PublishAsync(operation, label, "denied", null, repeated, token);
+            await PublishAsync(operation, label, "denied", null, repeated, token, durationMs: ElapsedMilliseconds(started));
             // An expected denial is model-visible data, not an opaque function exception.
             // No process ran, so do not manufacture an exit code or validation receipt.
             return (error.Message, false, -1);
         }
         catch
         {
-            await PublishAsync(operation, label, "failed", null, repeated, token);
+            await PublishAsync(operation, label, "failed", null, repeated, token, durationMs: ElapsedMilliseconds(started));
             throw;
         }
+        var duration = ElapsedMilliseconds(started);
+        var formatted = result.FormatForModel();
         await PublishAsync(operation, label, result.TimedOut ? "timed out" : result.ExitCode == 0 ? "succeeded" : "failed",
-            result.ExitCode, repeated, token);
+            result.ExitCode, repeated, token, durationMs: duration, outputCharacters: formatted.Length);
         if (source is not null) Validations.Record(command, result, source);
-        return (result.FormatForModel(), !result.TimedOut && result.ExitCode == 0, result.ExitCode);
+        return (formatted, !result.TimedOut && result.ExitCode == 0, result.ExitCode);
     }
 
     internal static bool SafeScriptCommand(string command) => command.Length <= 180 &&
         System.Text.RegularExpressions.Regex.IsMatch(command,
-            @"\A(?:node|python3?|bash) (?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(?:mjs|cjs|js|py|sh)(?: (?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(?:json|html|md))?\z",
+            @"\A(?:(?:npm|pnpm|yarn) run [A-Za-z0-9][A-Za-z0-9:_-]*|npm ci|(?:npm|pnpm|yarn) test|(?:node|python3?|bash) (?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(?:mjs|cjs|js|py|sh)(?: (?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(?:json|html|md))?)\z",
             System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
-    private async Task PublishAsync(int operation, string label, string phase, int? exitCode, int repeated, CancellationToken token, string? commandDigest = null, string? scriptCommand = null)
+    internal static long ElapsedMilliseconds(long started) => (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+
+    /// <summary>Size of what the model receives from a tool, as a count only; the content is never reported.</summary>
+    internal static int? OutputCharacters(object? result) => result switch
+    {
+        string text => text.Length,
+        TextContent content => content.Text?.Length ?? 0,
+        System.Text.Json.JsonElement element => element.GetRawText().Length,
+        _ => null
+    };
+
+    internal static string FormatDuration(long milliseconds) => milliseconds switch
+    {
+        < 1_000 => $"{milliseconds} ms",
+        < 60_000 => $"{milliseconds / 1_000.0:0.0} s",
+        _ => $"{milliseconds / 60_000} min {milliseconds % 60_000 / 1_000} s"
+    };
+
+    private async Task PublishAsync(int operation, string label, string phase, int? exitCode, int repeated, CancellationToken token,
+        string? commandDigest = null, string? scriptCommand = null, long? durationMs = null, int? outputCharacters = null)
     {
         token.ThrowIfCancellationRequested();
         // Reserve room for SDK/model progress in the bounded inbox. One explicit notice replaces
@@ -142,10 +167,12 @@ internal sealed class WorkspaceProgress(Guid itemId, Func<object, CancellationTo
         try
         {
             var message = $"{label} {phase}" + (exitCode is { } code ? $" (exit {code})" : "") +
+                (durationMs is { } elapsed ? $" in {FormatDuration(elapsed)}" : "") +
                 $" · operation {operation}; {Volatile.Read(ref _fileUpdates)} file update attempts returned." +
                 (repeated > 1 ? $" Same command run {repeated} times consecutively." : "");
             if (operation > limit) message = "Workspace progress reporting limit reached; later local operations are not shown. Work continues.";
-            await report(new { itemId, kind = "workspace-tool", message, operation, phase, exitCode, repeated, commandDigest, scriptCommand }, token);
+            await report(new { itemId, kind = "workspace-tool", message, operation, phase, exitCode, repeated, commandDigest, scriptCommand,
+                durationMs, outputCharacters }, token);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception)

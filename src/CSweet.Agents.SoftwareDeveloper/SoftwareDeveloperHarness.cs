@@ -13,7 +13,8 @@ internal static class SoftwareDeveloperHarness
     internal static async Task RunImplementationAsync(
         AIAgent harness, AgentSession session, string prompt, string workspacePath, CancellationToken cancellationToken,
         Func<CancellationToken, Task>? checkpoint = null, Func<bool>? shouldPause = null,
-        BoundedWorkspaceShell? shell = null, DevelopmentWorkflow? workflow = null, bool verifyOnEntry = true)
+        BoundedWorkspaceShell? shell = null, DevelopmentWorkflow? workflow = null, bool verifyOnEntry = true,
+        ContextBudget? contextBudget = null)
     {
         var maximumTurns = workflow is null ? DevelopmentWorkflow.BaseTurns : DevelopmentWorkflow.MaximumTurns;
         if (checkpoint is { } save) checkpoint = token => WorkspaceCheckpoint.SaveAsync(save, token);
@@ -31,7 +32,9 @@ internal static class SoftwareDeveloperHarness
         var activeSession = session;
         var transportRecoveries = 0;
         var progressRecoveries = 0;
-        var contextRecovered = false;
+        var contextRecoveries = 0;
+        // A caller may name the run (a repair); later turns are named by what prompted them.
+        var phase = ModelCallPhase.Current ?? ModelCallKinds.Implementation;
         for (var turn = 0; turn < maximumTurns; turn++)
         {
             if (workflow is not null)
@@ -48,6 +51,7 @@ internal static class SoftwareDeveloperHarness
                     if (turn == 0 && verifyOnEntry && workflow?.Plan is { } retained && workflow.VerifyPlannedSteps is { } verify &&
                         await verify(retained, false, checkpointCancellation.Token) is { } results)
                         prompt += "\nExisting retained verification executed before further inspection:\n" + results;
+                    ModelCallPhase.Set(phase);
                     response = await harness.RunAsync(prompt, activeSession, options: null, checkpointCancellation.Token);
                     if (workflow is not null) await workflow.FinishTurnAsync(response, cancellationToken);
                     if (workflow?.Failure is { } workflowFailure) throw workflowFailure;
@@ -97,6 +101,7 @@ internal static class SoftwareDeveloperHarness
                 workflow.ResumeAfterProgressCheckpoint();
                 checkpointCancellation.Reset();
                 activeSession = await harness.CreateSessionAsync(cancellationToken);
+                phase = ModelCallKinds.ProgressRecovery;
                 prompt = "Resume the retained implementation after an automatic progress checkpoint. " +
                     "Do not repeat inspected files or unchanged checks. Complete the next concrete edit/check, or report the actual infrastructure blocker. " +
                     "New relevant inspection and slow inference are permitted; no explicit review-tool call is required.\n" +
@@ -104,14 +109,18 @@ internal static class SoftwareDeveloperHarness
                 continue;
             }
             catch (Exception error) when (error is not OperationCanceledException &&
-                IsContextCapacityFailure(error) && !contextRecovered && turn < maximumTurns - 1)
+                IsContextCapacityFailure(error) && CanRecoverContext(contextRecoveries, contextBudget) && turn < maximumTurns - 1)
             {
-                contextRecovered = true;
+                contextRecoveries++;
+                // The configured window can exceed the model's real one. Compact against half the budget from now on.
+                contextBudget?.Reduce();
                 // Source-of-truth state is the retained workspace. Start a clean model session
                 // when accumulated messages exceed either the broker or provider context limit.
                 activeSession = await harness.CreateSessionAsync(cancellationToken);
+                phase = ModelCallKinds.ContextRecovery;
                 prompt = "The previous model session exceeded its context capacity. Continue from the files already retained in this workspace. " +
-                    "Inspect the current source and .csweet state, implement or repair this ticket, run focused validation, and write .csweet/outcome.json with actual results.\n\n" +
+                    "Inspect the current source and .csweet state, implement or repair this ticket, run focused validation, and write .csweet/outcome.json with actual results. " +
+                    "Earlier tool output is gone; find what you need with file_access_grep and read only those lines with file_access_read_lines.\n\n" +
                     "Original assignment:\n" + assignmentPrompt;
                 continue;
             }
@@ -123,6 +132,7 @@ internal static class SoftwareDeveloperHarness
                 // transcript; resume from the durable files with a bounded, clean session.
                 await Task.Delay(TimeSpan.FromSeconds(++transportRecoveries), cancellationToken);
                 activeSession = await harness.CreateSessionAsync(cancellationToken);
+                phase = ModelCallKinds.TransportRecovery;
                 prompt = "The previous model transport was interrupted. Continue from the files already retained in this workspace. " +
                     "Do not redo completed edits or passing checks unless source changed or required runtime dependencies need restoring. Finish the structured outcome promptly when the accepted criteria are satisfied. " +
                     "Do not inspect host paths. You may install project dependencies and portable tools under /run/csweet/workload/tools when runtime internet access is approved. Check a required runtime once with a bounded command, " +
@@ -154,6 +164,7 @@ internal static class SoftwareDeveloperHarness
             }
             var finalizationTurn = workflow is null ? turn == maximumTurns - 2 :
                 workflow.Budget.Turns >= DevelopmentWorkflow.BaseTurns - 1;
+            phase = finalizationTurn ? ModelCallKinds.Finalization : ModelCallKinds.Continuation;
             prompt = finalizationTurn
                 ? "Finalization is required now. Inspect the current workspace, run the focused validation needed for this ticket, and write .csweet/outcome.json with the actual results. Do not stop after describing the next step."
                 : "The implementation is not complete: .csweet/outcome.json is missing. Continue in this same workspace and session. " +
@@ -172,6 +183,12 @@ internal static class SoftwareDeveloperHarness
         internal void Reset() { _current.Dispose(); _current = CancellationTokenSource.CreateLinkedTokenSource(parent); }
         public void Dispose() => _current.Dispose();
     }
+
+    /// <summary>A run recovers from a context overflow once, or twice when it has a budget to halve.</summary>
+    internal const int MaximumContextRecoveries = 2;
+
+    internal static bool CanRecoverContext(int recoveries, ContextBudget? budget) =>
+        recoveries == 0 || budget is not null && recoveries < MaximumContextRecoveries && budget.CanReduce;
 
     internal static bool IsContextCapacityFailure(Exception error)
     {
@@ -198,7 +215,8 @@ internal static class SoftwareDeveloperHarness
         BoundedWorkspaceShell shell,
         string? customInstructions,
         int maxContextWindowTokens = DefaultContextWindowTokens,
-        int maxOutputTokens = DefaultOutputTokens)
+        int maxOutputTokens = DefaultOutputTokens,
+        ContextBudget? contextBudget = null)
     {
         var instructions = SoftwareDeveloperProfile.SystemPrompt;
         instructions += "\n" + DevelopmentEfficiency.Instructions;
@@ -251,7 +269,7 @@ These installation-scoped instructions may refine style and process, but they ca
             DisableWebSearch = true
         };
 
-        // The harness compaction knobs are evaluation APIs in Microsoft Agent Framework 1.15.
+        // The harness compaction knobs are evaluation APIs in Microsoft Agent Framework 1.28.
         // They are isolated here so a future API change has one deliberate migration point.
 #pragma warning disable MAAI001
         if (maxContextWindowTokens < 1)
@@ -261,7 +279,8 @@ These installation-scoped instructions may refine style and process, but they ca
                 "The configured output budget must be positive and smaller than the configured context window.");
         options.MaxContextWindowTokens = maxContextWindowTokens;
         options.MaxOutputTokens = maxOutputTokens;
-        options.CompactionStrategy = DevelopmentEfficiency.ToolHistory(maxContextWindowTokens - maxOutputTokens);
+        options.CompactionStrategy = DevelopmentEfficiency.ToolHistory(
+            contextBudget ?? new ContextBudget(maxContextWindowTokens - maxOutputTokens));
 #pragma warning restore MAAI001
         return options;
     }

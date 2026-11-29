@@ -20,7 +20,7 @@ internal sealed class DevelopmentPlanningService(
         if (saved is not null) ValidateDraft(saved, allowIncomplete: true);
         if (saved is not null && saved.Stories.All(x => x.Tasks.Count > 0)) return Request(saved);
 
-        using var client = await _chatClients.CreateAsync(context, ct);
+        using var client = await _chatClients.CreateAsync(context, ct, ModelCallKinds.Planning);
         const string instructions = """
 You are planning a software request before any coding begins for a solo software developer.
 For changes to an existing project, plan only the requested change and regression tests; do not rebuild the application. Preserve the human's

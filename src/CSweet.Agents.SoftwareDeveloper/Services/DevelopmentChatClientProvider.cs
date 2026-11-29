@@ -9,22 +9,28 @@ internal sealed class DevelopmentChatClientProvider(
 {
     private readonly AgentSettings _settings = settings;
     private readonly IAgentLlmClientFactory? _llmClientFactory = llmClientFactory;
-    internal async Task<IChatClient> CreateAsync(AgentRuntimeContext context, CancellationToken ct)
+    internal async Task<IChatClient> CreateAsync(AgentRuntimeContext context, CancellationToken ct,
+        string invocationKind = ModelCallKinds.General)
     {
         var provider = _settings.GetGuid("llmProviderId") ?? throw new OperationalDevelopmentException("Configure Daniel's LLM provider.");
         var model = _settings.GetString("llmModel");
         if (string.IsNullOrWhiteSpace(model)) throw new OperationalDevelopmentException("Configure Daniel's coding model.");
-        var selection = new AgentLlmSelection(provider, model);
-        try
+        var client = new PhasedChatClient(invocationKind, async (kind, token) =>
         {
-            return _llmClientFactory is null
-                ? context.CreateChatClient(selection)
-                : await _llmClientFactory.CreateChatClientAsync(selection, ct);
-        }
-        catch (InvalidOperationException error)
-        {
-            throw new OperationalDevelopmentException("The configured coding model is unavailable.", error);
-        }
+            var selection = new AgentLlmSelection(provider, model, new AgentLlmInvocationContext(InvocationKind: kind));
+            try
+            {
+                return _llmClientFactory is null
+                    ? context.CreateChatClient(selection)
+                    : await _llmClientFactory.CreateChatClientAsync(selection, token);
+            }
+            catch (InvalidOperationException error)
+            {
+                throw new OperationalDevelopmentException("The configured coding model is unavailable.", error);
+            }
+        });
+        await client.PrepareAsync(ct);
+        return client;
     }
 
 }

@@ -31,7 +31,7 @@ internal sealed class ProjectIntakeService
         var intake = pending.Length == 1 ? pending[0] : matches[0];
         if (intake.SourceMessageId == source.Id) { await Reply(ProjectSetupReply(intake)); return true; }
         var candidates = await context.Platform.Projects.DiscoverAsync(intake.Id, ct);
-        using var client = await _chatClients.CreateAsync(context, ct);
+        using var client = await _chatClients.CreateAsync(context, ct, ModelCallKinds.ProjectIntake);
         var response = await client.GetResponseAsync([
             new(ChatRole.System, """
 Interpret the current human message about the retained project request. Return JSON:
