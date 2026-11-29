@@ -16,6 +16,16 @@ public sealed class BrowserDeliveryRecipeTests
         }
     }
 
+    internal const string AnimatedRecordPage = """
+        <pre id="record"></pre><script>
+        let frames = 0;
+        requestAnimationFrame(function step() {
+            if (++frames === 12) document.getElementById('record').textContent = JSON.stringify({frames});
+            requestAnimationFrame(step);
+        });
+        </script>
+        """;
+
     [ChromiumFact]
     public async Task Animated_page_exports_its_actual_record_and_missing_record_has_a_deadline()
     {
@@ -23,15 +33,7 @@ public sealed class BrowserDeliveryRecipeTests
         try
         {
             await BrowserDeliveryRecipe.PrepareGuidanceAsync(root.FullName, CancellationToken.None);
-            await File.WriteAllTextAsync(Path.Combine(root.FullName, "index.html"), """
-                <pre id="record"></pre><script>
-                let frames = 0;
-                requestAnimationFrame(function step() {
-                    if (++frames === 12) document.getElementById('record').textContent = JSON.stringify({frames});
-                    requestAnimationFrame(step);
-                });
-                </script>
-                """);
+            await File.WriteAllTextAsync(Path.Combine(root.FullName, "index.html"), AnimatedRecordPage);
             await File.WriteAllTextAsync(Path.Combine(root.FullName, "test.mjs"), """
                 import assert from 'node:assert/strict';
                 import fs from 'node:fs/promises';
@@ -48,6 +50,11 @@ public sealed class BrowserDeliveryRecipeTests
                   };
                   syncBuiltinESMExports();
                 }
+                // Reproduce an unresponsive HTTP target-creation endpoint while real CDP is available.
+                const fetchNormally = globalThis.fetch;
+                globalThis.fetch = (url, options) => new URL(url).pathname === '/json/new'
+                  ? new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason), {once:true}))
+                  : fetchNormally(url, options);
                 // Chromium normalizes this URL. The returned page must still be our target.
                 const page = new URL('./index.html', import.meta.url).href.replace('/index.html', '/./index.html');
                 assert.deepEqual(await readBrowserRecord(page, 'record', 15000), {frames: 12});

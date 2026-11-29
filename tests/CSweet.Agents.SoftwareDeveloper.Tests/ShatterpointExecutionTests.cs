@@ -45,6 +45,10 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         await RunWithBrowserAsync(BrowserDeliveryRecipeTests.ChromiumFactAttribute.Executable!, "browser");
     }
 
+    [BrowserDeliveryRecipeTests.ChromiumFact, Trait("Category", "AgentHarness")]
+    public Task Assigned_developer_publishes_after_exporting_a_live_browser_record() =>
+        RunWithBrowserAsync(BrowserDeliveryRecipeTests.ChromiumFactAttribute.Executable!, "record-export");
+
     [Fact, Trait("Category", "AgentHarness")]
     public async Task Unlaunchable_assigned_browser_reports_infrastructure_before_inference()
     {
@@ -125,6 +129,17 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 fixture["verify.cjs"] = "if (!require('node:fs').existsSync('dist/index.html')) process.exit(1);";
             }
             if (mode == "submit-static") fixture.Clear();
+        }
+        if (mode == "record-export")
+        {
+            fixture.Clear();
+            fixture["verify.mjs"] = """
+                import assert from 'node:assert/strict';
+                import {readBrowserRecord} from './.csweet/browser-record.mjs';
+                const page = new URL('./index.html', import.meta.url).href;
+                assert.deepEqual(await readBrowserRecord(page, 'record'), {frames: 12});
+                """;
+            command = "node verify.mjs";
         }
         var source = new MemoryStream();
         using (var zip = new ZipArchive(source, ZipArchiveMode.Create, true))
@@ -290,6 +305,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             }
             var validation = Assert.Single(Assert.Single(publications).Validations!);
             Assert.True(validation.Command == command && validation.Succeeded && validation.ExitCode == 0);
+            if (mode == "record-export") return; // The single publication carries the successful live record check.
             if (mode is "tool-limit" or "empty-stop")
             {
                 if (mode == "empty-stop")
@@ -437,6 +453,14 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new { summary = "Startup candidate ready", changedFiles = new[] { "index.html" },
                         validations = new[] { "node verify.cjs", Restore }.Select(cmd => new { command = cmd }) }));
                 }
+            }
+            else if (mode == "record-export")
+            {
+                if (calls == 2) action = Write("index.html", BrowserDeliveryRecipeTests.AnimatedRecordPage);
+                else if (calls == 3) action = Call("execute_workspace_command", new { command });
+                else if (calls == 4) action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new { summary = "Verified live record",
+                    changedFiles = new[] { "index.html" }, validations = new[] { new { command } } }));
+                else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
             }
             else if (mode == "submit-static")
             {

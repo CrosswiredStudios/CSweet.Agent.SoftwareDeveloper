@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { once } from 'node:events';
+import { on, once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -26,39 +26,59 @@ export async function readBrowserRecord(pageUrl, elementId, timeoutMs = 45000) {
     'Chromium exited (' + (reason || code) + ') while ' + phase + ': ' + stderr.trim())));
   let socket;
   try {
-    let port;
-    while (!port) {
+    let endpoint;
+    while (!endpoint) {
       signal.throwIfAborted();
-      try { port = Number((await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]); }
-      catch (error) {
+      try {
+        const [port, path] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).trim().split(/\r?\n/);
+        if (Number(port) > 0 && path?.startsWith('/devtools/browser/'))
+          endpoint = 'ws://127.0.0.1:' + port + path;
+      } catch (error) {
         // Chrome for Windows briefly holds an exclusive handle while publishing the port.
         const sharingViolation = process.platform === 'win32' && ['EBUSY', 'EPERM', 'EACCES'].includes(error.code);
         if (error.code !== 'ENOENT' && !sharingViolation) throw error;
       }
-      if (!port) await delay(75, undefined, { signal });
+      if (!endpoint) await delay(75, undefined, { signal });
     }
-    phase = 'connecting to the scenario page';
-    // Attach to the target we created. Its displayed URL can change during navigation.
-    const response = await fetch('http://127.0.0.1:' + port + '/json/new?' + encodeURIComponent(pageUrl),
-      { method: 'PUT', signal });
-    if (!response.ok) throw new Error('Chromium could not create the scenario page (HTTP ' + response.status + ').');
-    const page = await response.json();
-    socket = new WebSocket(page.webSocketDebuggerUrl);
-    await once(socket, 'open', { signal });
+    phase = 'opening the browser debugger WebSocket';
+    socket = new WebSocket(endpoint);
+    socket.addEventListener('error', () => controller.abort(new Error('Chromium WebSocket failed while ' + phase)), { once: true });
     socket.addEventListener('close', () => controller.abort(new Error('Chromium closed while ' + phase)), { once: true });
-    phase = 'waiting for a JSON record in #' + elementId;
-    let id = 0;
-    for (;;) {
+    await once(socket, 'open', { signal });
+
+    let sequence = 0;
+    async function command(method, params, sessionId) {
       signal.throwIfAborted();
-      const reply = once(socket, 'message', { signal });
-      socket.send(JSON.stringify({ id: ++id, method: 'Runtime.evaluate', params: {
+      const id = ++sequence;
+      const messages = on(socket, 'message', { signal });
+      try {
+        socket.send(JSON.stringify({ id, method, params, sessionId }));
+        for await (const [event] of messages) {
+          const reply = JSON.parse(event.data);
+          if (reply.id !== id) continue; // CDP can send target events before the command reply.
+          if (reply.error) throw new Error(method + ': ' + reply.error.message);
+          return reply.result;
+        }
+      } finally {
+        await messages.return();
+      }
+    }
+    phase = 'creating the scenario tab';
+    const { targetId } = await command('Target.createTarget', { url: 'about:blank' });
+    phase = 'attaching to the scenario tab';
+    const { sessionId } = await command('Target.attachToTarget', { targetId, flatten: true });
+    phase = 'navigating the scenario tab';
+    const navigation = await command('Page.navigate', { url: pageUrl }, sessionId);
+    if (navigation.errorText) throw new Error('Chromium navigation failed: ' + navigation.errorText);
+
+    phase = 'waiting for a JSON record in #' + elementId;
+    for (;;) {
+      const evaluation = await command('Runtime.evaluate', {
         expression: 'document.getElementById(' + JSON.stringify(elementId) + ')?.textContent',
-        returnByValue: true } }));
-      const [event] = await reply;
-      const message = JSON.parse(event.data);
-      if (message.id !== id || message.error || message.result?.exceptionDetails)
-        throw new Error('Chromium could not read the record element.');
-      const value = message.result.result.value;
+        returnByValue: true
+      }, sessionId);
+      if (evaluation.exceptionDetails) throw new Error('Chromium could not read the record element.');
+      const value = evaluation.result.value;
       if (typeof value === 'string' && value.trim()) return JSON.parse(value);
       await delay(100, undefined, { signal });
     }
