@@ -47,6 +47,11 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
     private bool _checkedAfterEdit, _builtProject;
     private string _source = WorkspaceValidation.SourceFingerprint(root);
 
+    private int _toolIteration;
+    private (string Source, int Inspections, int Commands, int Checks) _turnStart;
+    private (string Source, int Inspections, int Commands, int Checks) CurrentProgress() =>
+        (WorkspaceValidation.SourceFingerprint(root), _inspections.Count, _commands.Count, Budget.Observations.Length);
+
     internal static async Task<DevelopmentWorkflow> LoadAsync(string root, string key, Guid source,
         AgentRuntimeContext context, CancellationToken token)
     {
@@ -76,14 +81,29 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
         });
     }
 
-    internal HarnessAgentOptions Configure(HarnessAgentOptions options)
+    internal AIAgent CreateHarness(IChatClient client, HarnessAgentOptions options)
     {
         options.ChatOptions!.Instructions += "\n" + Instructions;
         options.ChatOptions.Tools ??= [];
         options.ChatOptions.Tools.Add(AIFunctionFactory.Create(RecordPlanAsync, "record_execution_plan"));
         options.ChatOptions.Tools.Add(AIFunctionFactory.Create(ReviewAsync, "review_execution_progress"));
         options.ChatOptions.Tools.Add(AIFunctionFactory.Create(ReportInfrastructureAsync, "report_infrastructure_blocker"));
-        return options;
+        // The framework normally asks the provider for a closing sentence with tools disabled.
+        // Yield locally at that boundary, after all results are in history and all tool callbacks finished.
+        bool YieldToController(ChatOptions? chat, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            return _toolIteration == SoftwareDeveloperHarness.MaximumIterationsPerRequest && chat?.Tools is not { Count: > 0 } &&
+                Plan is not null && (File.Exists(Path.Combine(root, ".csweet", "outcome.json")) || CurrentProgress() != _turnStart);
+        }
+        static ChatResponse EndRound() => new(new ChatMessage(ChatRole.Assistant, "Tool iteration limit reached. Returning control to the execution controller."))
+            { FinishReason = ChatFinishReason.Stop };
+        var bounded = client.AsBuilder().Use(
+            (messages, chat, inner, token) => YieldToController(chat, token)
+                ? Task.FromResult(EndRound()) : inner.GetResponseAsync(messages, chat, token),
+            (messages, chat, inner, token) => YieldToController(chat, token)
+                ? EndRound().ToChatResponseUpdates().ToAsyncEnumerable() : inner.GetStreamingResponseAsync(messages, chat, token)).Build();
+        return bounded.AsHarnessAgent(options);
     }
 
     internal string ResumeContext => JsonSerializer.Serialize(new
@@ -116,8 +136,9 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
         try
         {
             if (Failure is { } failure) throw failure;
+            _toolIteration = invocation.Iteration + 1;
             Budget = Budget with { ToolCalls = Budget.ToolCalls + 1,
-                PeakToolIteration = Math.Max(Budget.PeakToolIteration, invocation.Iteration + 1) };
+                PeakToolIteration = Math.Max(Budget.PeakToolIteration, _toolIteration) };
             var name = invocation.Function.Name;
             var workspace = name.StartsWith("file_access_", StringComparison.Ordinal) || name is "execute_workspace_command" or "execute_workspace_commands";
             var inspection = name is "file_access_read" or "file_access_read_lines" or "file_access_ls" or "file_access_grep";

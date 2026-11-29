@@ -44,6 +44,8 @@ internal sealed partial class DevelopmentWorkflow
             if (!Budget.Extended || Budget.Turns >= MaximumTurns)
                 throw new DevelopmentBudgetException(Budget, Plan);
         }
+        _toolIteration = 0;
+        _turnStart = CurrentProgress();
         Budget = Budget with { Turns = Budget.Turns + 1, TotalTurns = Budget.TotalTurns + 1 };
         await SaveAsync(token);
     }

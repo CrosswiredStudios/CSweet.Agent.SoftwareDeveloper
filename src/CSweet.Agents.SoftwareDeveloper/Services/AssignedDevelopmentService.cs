@@ -237,8 +237,8 @@ internal sealed partial class AssignedDevelopmentService(
                 resumeSummary: progress.Validations.Summary(workspacePath)), BrowserSmokeCheck.Required(item) ? browser : null, workflow);
         harnessOptions.ChatOptions.Tools.Add(scenarios.Tool());
         if (BrowserScenarioCheck.Required(item)) workflow.FirstBrowserCheck = scenarios.TryFirstBuildAsync;
-        AIAgent harness = progress.Attach(chatClient.AsHarnessAgent(workflow.Configure(discussion.Attach(
-            await CalendarHarness.ConfigureAsync(context, harnessOptions, cancellationToken)))));
+        AIAgent harness = progress.Attach(workflow.CreateHarness(chatClient, discussion.Attach(
+            await CalendarHarness.ConfigureAsync(context, harnessOptions, cancellationToken))));
         harness = discussion.AttachPauseGuard(harness);
 
         await context.ReportProgressAsync(

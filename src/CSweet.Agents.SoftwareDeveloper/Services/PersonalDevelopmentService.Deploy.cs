@@ -137,7 +137,7 @@ internal sealed partial class PersonalDevelopmentService
                     token => context.Platform.Git.UploadCheckpointAsync(workspace, 1, token,
                         resumeSummary: progress.Validations.Summary(root)));
                 options.ChatOptions.Tools.Add(browser.Tool());
-                var harness = progress.Attach(client.AsHarnessAgent(workflow.Configure(options)));
+                var harness = progress.Attach(workflow.CreateHarness(client, options));
                 var session = await harness.CreateSessionAsync(ct);
                 try
                 {

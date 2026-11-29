@@ -35,6 +35,10 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     [Fact, Trait("Category", "AgentHarness")]
     public Task Assigned_developer_resumes_after_the_inner_tool_iteration_limit() => RunAssignedAsync(true, "tool-limit");
 
+    [Fact, Trait("Category", "AgentHarness")]
+    public Task Assigned_developer_checkpoints_and_continues_when_tool_limit_would_return_empty_stop() =>
+        RunAssignedAsync(true, "empty-stop");
+
     [BrowserDeliveryRecipeTests.ChromiumFact, Trait("Category", "AgentHarness")]
     public async Task First_build_returns_real_input_events_before_further_edits()
     {
@@ -145,6 +149,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             Input = JsonSerializer.SerializeToElement(new { allowedOutcomeCodes = new[] { "code-published", "blocked" } })
         };
         var states = new Dictionary<string, AgentOperatingStateResponse>();
+        var savedFinalBatch = false;
         var saves = new List<(string Digest, string Metadata)>();
         var publications = new List<PublishGitWorkspaceRequest>();
         var runtime = new AgentTestRuntime()
@@ -167,6 +172,11 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             {
                 if (r.Direction == "pull") return Task.FromResult(new GitWorkspaceSyncResult(source.ToArray()));
                 var digest = Convert.ToHexStringLower(SHA256.HashData(r.Archive!));
+                if (mode == "empty-stop")
+                {
+                    using var archive = new ZipArchive(new MemoryStream(r.Archive!));
+                    savedFinalBatch = archive.GetEntry("observation.md") is not null;
+                }
                 saves.Add((digest, JsonSerializer.Serialize(r.ResumeSummary)));
                 return Task.FromResult(new GitWorkspaceSyncResult { Checkpoint = new(workspace, 1, digest) });
             })
@@ -182,7 +192,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 (_, _) => Task.FromResult(Empty<WorkItemComment>()))
             .RegisterCapability<CleanupGitWorkspaceRequest, GitWorkspaceCleanupResult>(GitWorkspaceCapabilities.Cleanup,
                 (_, _) => Task.FromResult(new GitWorkspaceCleanupResult(workspace, false, null)));
-        using var model = new DiagnosticClient(command, module, check, python, mode);
+        using var model = new DiagnosticClient(command, module, check, python, mode, () => savedFinalBatch);
         var installation = Guid.NewGuid();
         var host = new AgentTestHost(new SoftwareDeveloperAgent(model), runtime, installationId: installation.ToString());
         var settings = new Dictionary<string, JsonElement> { ["llmProviderId"] = JsonSerializer.SerializeToElement(Guid.NewGuid().ToString()),
@@ -280,8 +290,14 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             }
             var validation = Assert.Single(Assert.Single(publications).Validations!);
             Assert.True(validation.Command == command && validation.Succeeded && validation.ExitCode == 0);
-            if (mode == "tool-limit")
+            if (mode is "tool-limit" or "empty-stop")
             {
+                if (mode == "empty-stop")
+                {
+                    Assert.Equal(0, model.ToolFreeCalls);
+                    Assert.True(model.ResumedWithSavedBatch);
+                }
+                else Assert.Equal(1, model.ToolFreeCalls);
                 var budget = states.Values.Select(s => s.Payload.Deserialize<ExecutionPlan>(Web)?.Budget).Single(b => b != null)!;
                 Assert.Equal(SoftwareDeveloperHarness.MaximumIterationsPerRequest, budget.PeakToolIteration);
                 Assert.Equal(2, budget.Turns);
@@ -319,10 +335,13 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         </script></body>
         """;
 
-    private sealed class DiagnosticClient(string command, string module, string scene, bool python, string? mode) : IChatClient, IAgentLlmClientFactory
+    private sealed class DiagnosticClient(string command, string module, string scene, bool python, string? mode,
+        Func<bool> finalBatchSaved) : IChatClient, IAgentLlmClientFactory
     {
         private int calls, callsAfterToolLimit;
         public int Calls => calls;
+        public int ToolFreeCalls { get; private set; }
+        public bool ResumedWithSavedBatch { get; private set; }
         public int Submissions { get; private set; }
         public bool SawEarlyEvidence { get; private set; }
         private bool repaired;
@@ -348,12 +367,39 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             FunctionCallContent Write(string fileName, string content) => Call("file_access_write", new { fileName, content, overwrite = true });
             FunctionCallContent action;
             if (mode == "no-plan") { yield return new(ChatRole.Assistant, "I will start shortly"); yield break; }
+            if (options?.Tools is not { Count: > 0 }) ToolFreeCalls++;
             var iterationCap = SoftwareDeveloperHarness.MaximumIterationsPerRequest;
-            if (calls == 1 || (mode == "tool-limit" && calls <= iterationCap))
+            var repeatPlan = mode == "tool-limit" && calls <= iterationCap || mode == "empty-stop" && calls < iterationCap;
+            if (calls == 1 || repeatPlan)
                 action = Call("record_execution_plan", new { steps = new[] {
                     new { requirement = "Inspect modules", verification = "Inspect project metadata" },
                     new { requirement = "Connect scene to player", verification = command },
                     new { requirement = "Deliver checked module", verification = "Verify saved receipt" } } });
+            else if (mode == "empty-stop")
+            {
+                if (options?.Tools is not { Count: > 0 } tools)
+                {
+                    // Neon Cascade's provider returned empty assistant text with finish_reason=stop.
+                    yield return new(ChatRole.Assistant, "") { FinishReason = ChatFinishReason.Stop };
+                    yield break;
+                }
+                if (calls == iterationCap)
+                {
+                    var observation = new FunctionCallContent("observation", "file_access_write",
+                        new Dictionary<string, object?> { ["fileName"] = "observation.md", ["content"] = "Smoke check recorded." });
+                    yield return new(ChatRole.Assistant, [Write(module, "def create_player(): return 1\n"), observation]);
+                    yield break;
+                }
+                if (callsAfterToolLimit++ == 0)
+                {
+                    var results = messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>().Select(r => r.CallId).ToHashSet();
+                    ResumedWithSavedBatch = finalBatchSaved() && tools.OfType<AIFunction>().Any(t => t.Name == "file_access_write")
+                        && results.Contains("action-" + iterationCap) && results.Contains("observation");
+                    action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new { summary = "Submitted retained implementation",
+                        changedFiles = new[] { module, "observation.md" }, validations = new[] { new { command } } }));
+                }
+                else { yield return new(ChatRole.Assistant, "Complete"); yield break; }
+            }
             else if (mode == "tool-limit")
             {
                 if (!messages.Any(m => m.Role == ChatRole.User && m.Text.Contains("The implementation is not complete")))
