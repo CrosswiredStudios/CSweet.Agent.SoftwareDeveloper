@@ -10,11 +10,11 @@ internal static class SoftwareDeveloperHarness
     internal const int DefaultOutputTokens = 128_000;
     internal const int MaximumIterationsPerRequest = 48;
 
-    internal static async Task RunImplementationAsync(
+    internal static async Task<SoftwareDevelopmentOutcome?> RunImplementationAsync(
         AIAgent harness, AgentSession session, string prompt, string workspacePath, CancellationToken cancellationToken,
         Func<CancellationToken, Task>? checkpoint = null, Func<bool>? shouldPause = null,
         BoundedWorkspaceShell? shell = null, DevelopmentWorkflow? workflow = null, bool verifyOnEntry = true,
-        ContextBudget? contextBudget = null)
+        ContextBudget? contextBudget = null, Func<CancellationToken, Task<SoftwareDevelopmentOutcome>>? readOutcome = null)
     {
         var maximumTurns = workflow is null ? DevelopmentWorkflow.BaseTurns : DevelopmentWorkflow.MaximumTurns;
         if (checkpoint is { } save) checkpoint = token => WorkspaceCheckpoint.SaveAsync(save, token);
@@ -33,13 +33,14 @@ internal static class SoftwareDeveloperHarness
         var transportRecoveries = 0;
         var progressRecoveries = 0;
         var contextRecoveries = 0;
+        int? reportCorrectionTurn = null;
         // A caller may name the run (a repair); later turns are named by what prompted them.
         var phase = ModelCallPhase.Current ?? ModelCallKinds.Implementation;
-        for (var turn = 0; turn < maximumTurns; turn++)
+        for (var turn = 0; turn < maximumTurns || turn == reportCorrectionTurn; turn++)
         {
             if (workflow is not null)
             {
-                await workflow.BeginTurnAsync(cancellationToken);
+                await workflow.BeginTurnAsync(cancellationToken, reportCorrection: turn == reportCorrectionTurn);
                 if (workflow.Budget.Extended)
                     prompt += "\nVerified progress earned a bounded continuation. Finish the remaining criterion and report the executed result.";
             }
@@ -144,12 +145,25 @@ internal static class SoftwareDeveloperHarness
             if (shouldPause?.Invoke() == true)
             {
                 if (checkpoint is not null) await checkpoint(cancellationToken);
-                return;
+                return null;
             }
             var approval = response.Messages.SelectMany(x => x.Contents).OfType<ToolApprovalRequestContent>().FirstOrDefault();
             if (approval is not null)
                 throw new InvalidOperationException("The implementation paused for a tool approval that cannot be handled in unattended development. No approval was granted.");
-            if (File.Exists(Path.Combine(workspacePath, ".csweet", "outcome.json"))) return;
+            if (File.Exists(Path.Combine(workspacePath, ".csweet", "outcome.json")) || reportCorrectionTurn.HasValue)
+            {
+                if (readOutcome is null) return null;
+                try
+                {
+                    return await readOutcome(cancellationToken);
+                }
+                catch (ImplementationOutcomeException error) when (!reportCorrectionTurn.HasValue)
+                {
+                    reportCorrectionTurn = turn + 1;
+                    prompt = error.Message + "\nCorrect .csweet/outcome.json with the workspace tools. Preserve the implementation and the commands actually run.";
+                    continue;
+                }
+            }
             if (checkpoint is not null) await checkpoint(cancellationToken);
             var lastAssistant = response.Messages.LastOrDefault(x => x.Role == ChatRole.Assistant);
             if (lastAssistant is not null &&

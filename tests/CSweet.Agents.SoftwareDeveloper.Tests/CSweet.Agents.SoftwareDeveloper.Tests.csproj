@@ -13,5 +13,6 @@
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />
+    <None Update="Fixtures/neon-cascade-six-string-outcome.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

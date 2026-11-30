@@ -246,10 +246,14 @@ internal sealed partial class AssignedDevelopmentService(
             cancellationToken);
         // A prior attempt's report must not satisfy this attempt after an incomplete model turn.
         File.Delete(Path.Combine(workspacePath, ".csweet", "outcome.json"));
+        var hasRuntimeChecks = BrowserSmokeCheck.Required(item) || BrowserScenarioCheck.Required(item);
+        Task<SoftwareDevelopmentOutcome> ReadReportAsync(CancellationToken token) => ReadCheckpointedOutcomeAsync(
+            workspacePath, ct => context.Platform.Git.UploadAsync(workspace, assignmentRevision, ct), token, hasRuntimeChecks);
         var session = await harness.CreateSessionAsync(cancellationToken);
+        SoftwareDevelopmentOutcome? outcome;
         try
         {
-            await SoftwareDeveloperHarness.RunImplementationAsync(
+            outcome = await SoftwareDeveloperHarness.RunImplementationAsync(
                 harness,
                 session,
                 BuildAssignmentPrompt(operationId, item, assignmentRevision,
@@ -263,7 +267,7 @@ internal sealed partial class AssignedDevelopmentService(
                 cancellationToken, token => context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, token,
                     resumeSummary: progress.Validations.Summary(workspacePath)),
                 () => discussion.Pending is not null, shell, workflow, verifyOnEntry: managerDirections.Count == 0,
-                contextBudget: contextBudget);
+                contextBudget: contextBudget, readOutcome: ReadReportAsync);
         }
         catch (Exception error) when (error is not OperationCanceledException && discussion.Pending is not null)
         {
@@ -271,9 +275,7 @@ internal sealed partial class AssignedDevelopmentService(
         }
         if (discussion.Pending is { } pending) throw new TicketResponseRequiredException(pending);
 
-        var hasRuntimeChecks = BrowserSmokeCheck.Required(item) || BrowserScenarioCheck.Required(item);
-        var outcome = await ReadCheckpointedOutcomeAsync(workspacePath,
-            token => context.Platform.Git.UploadAsync(workspace, assignmentRevision, token), cancellationToken, hasRuntimeChecks);
+        ArgumentNullException.ThrowIfNull(outcome);
         var submission = new BrowserSubmission(workspacePath, progress.Validations, shell, browser, scenarios,
             BrowserSmokeCheck.Required(item), BrowserScenarioCheck.Required(item));
         outcome = await progress.Validations.VerifyWithRepairAsync(outcome, shell, workspacePath, async (failed, token) =>
@@ -282,16 +284,16 @@ internal sealed partial class AssignedDevelopmentService(
             // Retain files and execution receipts, not the failed attempt's expanding tool transcript.
             var repairSession = await harness.CreateSessionAsync(token);
             ModelCallPhase.Set(ModelCallKinds.Repair);
-            await SoftwareDeveloperHarness.RunImplementationAsync(harness, repairSession,
+            var repaired = await SoftwareDeveloperHarness.RunImplementationAsync(harness, repairSession,
                 BuildAssignmentPrompt(operationId, item, assignmentRevision, technicalGuidance, dependencyPlans,
                     reviewFeedback, managerDirections, discussion.CurrentThread) +
                 "\nThe completion checks failed verification. Repair only the failed check or underlying defect; retain passing checks and all acceptance criteria. Do not expand the ticket into unrelated policy or fixture suites. " +
                 WorkspaceValidation.Guidance + "\n" + DevelopmentDiagnostics.FailedValidationSummary(failed),
                 workspacePath, token, ct => context.Platform.Git.UploadAsync(workspace, assignmentRevision, ct),
-                () => discussion.Pending is not null, shell, workflow, contextBudget: contextBudget);
+                () => discussion.Pending is not null, shell, workflow, contextBudget: contextBudget, readOutcome: ReadReportAsync);
             if (discussion.Pending is { } waiting) throw new TicketResponseRequiredException(waiting);
-            return await ReadCheckpointedOutcomeAsync(workspacePath,
-                ct => context.Platform.Git.UploadAsync(workspace, assignmentRevision, ct), token, hasRuntimeChecks);
+            ArgumentNullException.ThrowIfNull(repaired);
+            return repaired;
         }, cancellationToken, submission.VerifyAsync);
         await context.Platform.Git.UploadAsync(workspace, assignmentRevision, cancellationToken);
         if (outcome.Validations.Count == 0 ||

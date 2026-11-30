@@ -30,19 +30,25 @@ internal static class ImplementationOutcomeReader
             outcome = JsonSerializer.Deserialize<SoftwareDevelopmentOutcome>(
                 json, SerializerOptions);
         }
-        catch (JsonException)
+        catch (JsonException error)
         {
+            if (error.Path is { } pathInReport && pathInReport.StartsWith("$.validations[", StringComparison.OrdinalIgnoreCase)
+                && pathInReport.EndsWith(']'))
+                throw new ImplementationOutcomeException(
+                    $"The completion report field {pathInReport} must be an object with a command string. Use {{\"command\":\"...\"}} for each validation.");
             throw new ImplementationOutcomeException(
-                "The completion report .csweet/outcome.json must contain valid JSON with summary, changedFiles, and validations fields.");
+                $"The completion report requires valid JSON matching the report schema. {error.Message}");
         }
 
         if (outcome is null || string.IsNullOrWhiteSpace(outcome.Summary))
             throw new ImplementationOutcomeException("The completion report requires a nonempty summary of what was implemented or verified.");
         if (outcome.ChangedFiles is null || outcome.ChangedFiles.Any(string.IsNullOrWhiteSpace))
             throw new ImplementationOutcomeException("The completion report requires a changedFiles array of file paths; use [] when retained work already satisfies the task.");
-        if (outcome.Validations is null || (!hasRuntimeChecks && outcome.Validations.Count == 0) ||
-            outcome.Validations.Any(x => x is null || string.IsNullOrWhiteSpace(x.Command)))
+        if (outcome.Validations is null || (!hasRuntimeChecks && outcome.Validations.Count == 0))
             throw new ImplementationOutcomeException("The completion report requires validations with the commands actually run and their real results, including for unchanged work.");
+        for (var index = 0; index < outcome.Validations.Count; index++)
+            if (string.IsNullOrWhiteSpace(outcome.Validations[index]?.Command))
+                throw new ImplementationOutcomeException($"The completion report field $.validations[{index}].command requires a nonempty command string.");
         if (outcome.FindingResolutions is { } resolutions)
         {
             // Reject only what cannot be used. An ID is matched against the prompt's review IDs later, and an

@@ -35,9 +35,10 @@ internal sealed partial class DevelopmentWorkflow
         Budget = Budget with { Attempt = attempt, Turns = 0, LastImprovementTurn = 0, Extended = false };
     }
 
-    internal async Task BeginTurnAsync(CancellationToken token)
+    internal async Task BeginTurnAsync(CancellationToken token, bool reportCorrection = false)
     {
-        if (Budget.Turns >= BaseTurns)
+        // A report submitted on the last work turn still gets its single metered correction.
+        if (!reportCorrection && Budget.Turns >= BaseTurns)
         {
             if (!Budget.Extended && Budget.Turns == BaseTurns && Budget.LastImprovementTurn >= BaseTurns - 1)
                 Budget = Budget with { Extended = true };

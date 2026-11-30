@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using CSweet.Agent.SDK;
 using CSweet.Agent.Testing;
 using CSweet.WorkManagement.Contracts;
@@ -38,6 +39,17 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     [Fact, Trait("Category", "AgentHarness")]
     public Task Assigned_developer_checkpoints_and_continues_when_tool_limit_would_return_empty_stop() =>
         RunAssignedAsync(true, "empty-stop");
+
+    [BrowserDeliveryRecipeTests.ChromiumFact, Trait("Category", "AgentHarness")]
+    public Task Neon_Cascade_six_string_report_is_corrected_in_the_repair_session() =>
+        RunWithBrowserAsync(BrowserDeliveryRecipeTests.ChromiumFactAttribute.Executable!, "report-corrected");
+
+    [Fact, Trait("Category", "AgentHarness")]
+    public Task Neon_Cascade_six_string_report_rejected_twice_withholds_publication() =>
+        RunAssignedAsync(true, "report-rejected");
+
+    private static string IncidentReport => File.ReadAllText(Path.Combine(
+        AppContext.BaseDirectory, "Fixtures", "neon-cascade-six-string-outcome.json"));
 
     [BrowserDeliveryRecipeTests.ChromiumFact, Trait("Category", "AgentHarness")]
     public async Task First_build_returns_real_input_events_before_further_edits()
@@ -142,6 +154,22 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             command = "node verify.mjs";
         }
         var source = new MemoryStream();
+        if (mode is "report-corrected" or "report-rejected")
+        {
+            fixture.Clear();
+            module = "src/main.js";
+            command = "node --check src/main.js";
+            fixture[module] = "const broken = ;";
+            fixture["src/constants.js"] = """
+                export const BRICK = {COLS:8, ROWS:10}, COLORS = {a:1,b:2,c:3,d:4};
+                export const CANVAS_W = 1920, CANVAS_H = 1080, FPS_TARGET = 60;
+                export const PADDLE = {SPEED:800}, BALL = {INITIAL_SPEED:420};
+                """;
+            fixture["package.json"] = """{"type":"module"}""";
+            fixture["src/utils.js"] = "export {};";
+            fixture["build/index.html"] = TestPage("r").Replace("<body>", "<body><canvas></canvas>");
+            fixture["observation-start-screen.md"] = "# Start screen observations\n";
+        }
         using (var zip = new ZipArchive(source, ZipArchiveMode.Create, true))
             foreach (var (file, content) in fixture)
             {
@@ -152,7 +180,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         var root = PlatformGitWorkspaceClient.LocalWorkspacePath(workspace);
         var item = Empty<WorkItem>() with { Id = Guid.NewGuid(), Title = "Connect scene and player modules",
             Development = new(Guid.NewGuid(), "linux", ["Use the project check"], ["Scene can construct the player"]) };
-        if (browserTest) item = item with { Planning = new WorkItemPlanningSpecification([], ["One key event is observed"])
+        if (browserTest || mode == "report-corrected") item = item with { Planning = new WorkItemPlanningSpecification([], ["One key event is observed"])
             { Verifications = [new("browser-smoke"), new("browser-interaction") { CriterionIndexes = [0] }] } };
         if (submission || mode == "submit-static") item = item with { Planning = new WorkItemPlanningSpecification([], ["Display the startup canvas"])
             { Verifications = [new("browser-smoke") { RequireCanvas = true }] } };
@@ -265,6 +293,25 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             }
             Assert.True(result.Succeeded, result.Error);
             var outcome = result.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
+            if (mode is "report-corrected" or "report-rejected")
+            {
+                Assert.True(model.ReportCorrections == 1, $"After {model.Calls} model calls: {outcome.Summary}");
+                if (mode == "report-rejected")
+                {
+                    Assert.Contains("$.validations[0]", outcome.Summary);
+                    Assert.Equal(WorkExecutionDispositions.Blocked, outcome.Disposition);
+                    Assert.Empty(publications);
+                }
+                else
+                {
+                    Assert.True(outcome.Disposition == WorkExecutionDispositions.Completed, outcome.Summary);
+                    var receipts = Assert.Single(publications).Validations!;
+                    Assert.Equal(JsonNode.Parse(IncidentReport)!["validations"]!.Deserialize<string[]>(),
+                        receipts.Select(v => v.Command));
+                    Assert.All(receipts, v => Assert.True(v.Succeeded && v.ExitCode == 0, v.Command));
+                }
+                return;
+            }
             if (mode is "repeats" or "extended-limit" or "no-plan")
             {
                 Assert.Equal(WorkExecutionDispositions.Blocked, outcome.Disposition);
@@ -359,6 +406,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         public int ToolFreeCalls { get; private set; }
         public bool ResumedWithSavedBatch { get; private set; }
         public int Submissions { get; private set; }
+        public int ReportCorrections { get; private set; }
         public bool SawEarlyEvidence { get; private set; }
         private bool repaired;
         private readonly Stopwatch timer = new();
@@ -391,6 +439,48 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     new { requirement = "Inspect modules", verification = "Inspect project metadata" },
                     new { requirement = "Connect scene to player", verification = command },
                     new { requirement = "Deliver checked module", verification = "Verify saved receipt" } } });
+            else if (mode is "report-corrected" or "report-rejected")
+            {
+                const string reportPath = ".csweet/outcome.json";
+                // In the repeated-rejection case the bad report arrives on the final ordinary work turn.
+                var delay = mode == "report-rejected" ? DevelopmentWorkflow.BaseTurns - 2 : 0;
+                if (calls >= 5 && calls < 5 + delay)
+                {
+                    yield return new(ChatRole.Assistant, "Finishing the report");
+                    yield break;
+                }
+                switch (calls >= 5 ? calls - delay : calls)
+                {
+                    case 2:
+                        action = Write(reportPath, JsonSerializer.Serialize(new { summary = "Check startup source",
+                            changedFiles = new[] { module }, validations = new[] { new { command } } }));
+                        break;
+                    case 4:
+                        Assert.Contains(messages, m => m.Role == ChatRole.User && m.Text.Contains("completion checks failed verification"));
+                        action = Write(module, "export {};");
+                        break;
+                    case 5:
+                        action = Write(reportPath, IncidentReport);
+                        break;
+                    case 7:
+                        var rejection = Assert.Single(messages, m => m.Role == ChatRole.User && m.Text.Contains("$.validations[0]")).Text;
+                        Assert.Contains("{\"command\":\"...\"}", rejection);
+                        Assert.Contains(messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>(), c => c.CallId == $"action-{5 + delay}");
+                        Assert.Contains(options!.Tools!, t => t is AIFunction f && f.Name == "file_access_write");
+                        ReportCorrections++;
+                        var report = JsonNode.Parse(IncidentReport)!;
+                        if (mode == "report-corrected")
+                            report["validations"] = new JsonArray(report["validations"]!.AsArray().Select(v =>
+                                (JsonNode)new JsonObject { ["command"] = v!.GetValue<string>() }).ToArray());
+                        action = Write(reportPath, report.ToJsonString());
+                        break;
+                    case 3 or 6 or 8:
+                        yield return new(ChatRole.Assistant, "Submitted");
+                        yield break;
+                    default:
+                        throw new InvalidOperationException($"Unexpected report repair call {calls}.");
+                }
+            }
             else if (mode == "empty-stop")
             {
                 if (options?.Tools is not { Count: > 0 } tools)
