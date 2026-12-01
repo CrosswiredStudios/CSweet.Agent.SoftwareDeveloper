@@ -40,6 +40,11 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     public Task Long_publication_evidence_reaches_review_with_a_bounded_ticket_comment() =>
         RunAssignedAsync(true, "long-evidence");
 
+    [Theory, Trait("Category", "AgentHarness")]
+    [InlineData("orphan-publication")]
+    [InlineData("different-publication")]
+    public Task Unchanged_ticket_recovers_only_its_exact_published_commit(string mode) => RunAssignedAsync(true, mode);
+
     [Fact, Trait("Category", "AgentHarness")]
     public Task Assigned_developer_checkpoints_and_continues_when_tool_limit_would_return_empty_stop() =>
         RunAssignedAsync(true, "empty-stop");
@@ -101,6 +106,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     private async Task RunAssignedAsync(bool python, string? mode = null)
     {
         var command = python ? "python -m unittest" : "pnpm run typecheck";
+        var unchanged = mode is "orphan-publication" or "different-publication";
         var module = python ? "player.py" : "player.mjs";
         var check = python ? "test_scene.py" : "scene.mjs";
         var fixture = new Dictionary<string, string>
@@ -109,6 +115,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 : "import { create_player } from './player.mjs';\nif (create_player() !== 1) throw Error('invalid player');\n",
             [module] = python ? "# initial module" : "// initial module"
         };
+        if (unchanged) fixture[module] = "def create_player(): return 1\n";
         var submission = mode is "submit-restored" or "submit-broken";
         var browserTest = submission || mode is "browser" or "missing-browser" or "submit-static";
         if (!python)
@@ -228,7 +235,10 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 return Task.FromResult(new GitWorkspaceSyncResult { Checkpoint = new(workspace, 1, digest) });
             })
             .RegisterCapability<InspectGitWorkspaceRequest, GitWorkspaceInspection>(GitWorkspaceCapabilities.Inspect,
-                (_, _) => Task.FromResult(new GitWorkspaceInspection(workspace, "Modified", true,
+                (r, _) => Task.FromResult(unchanged ? new GitWorkspaceInspection(workspace, "Clean", false, [], []) {
+                    History = r.IncludeHistory ? new(item.Development.RepositoryId, new string('a', 40),
+                        new string(mode == "orphan-publication" ? 'a' : 'c', 40), new string('b', 40),
+                        "work/retained", "main", null, true, [], null) : null } : new GitWorkspaceInspection(workspace, "Modified", true,
                     mode == "long-evidence" ? Enumerable.Range(0, 100).Select(i => $"src/{new string('a', 110)}/{i}.py").ToArray() : [module], [])))
             .RegisterCapability<PublishGitWorkspaceRequest, GitWorkspacePublication>(GitWorkspaceCapabilities.Publish, (r, _) =>
             {
@@ -250,7 +260,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 })
             .RegisterCapability<CleanupGitWorkspaceRequest, GitWorkspaceCleanupResult>(GitWorkspaceCapabilities.Cleanup,
                 (_, _) => Task.FromResult(new GitWorkspaceCleanupResult(workspace, false, null)));
-        using var model = new DiagnosticClient(command, module, check, python, mode == "long-evidence" ? null : mode, () => savedFinalBatch);
+        using var model = new DiagnosticClient(command, module, check, python, unchanged || mode == "long-evidence" ? null : mode, () => savedFinalBatch);
         var installation = Guid.NewGuid();
         var host = new AgentTestHost(new SoftwareDeveloperAgent(model), runtime, installationId: installation.ToString());
         var settings = new Dictionary<string, JsonElement> { ["llmProviderId"] = JsonSerializer.SerializeToElement(Guid.NewGuid().ToString()),
@@ -262,6 +272,19 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             try { result = await host.ExecuteCapabilityAsync(WorkManagementCapabilityNames.ExecutionRun, assignment); }
             finally { output.WriteLine(model.LastCheck); }
             output.WriteLine($"{command}: first diagnostic at model call {model.DiagnosticCall}, {model.DiagnosticMs} ms from first edit; checkpoint saves {saves.Count}.");
+            if (unchanged)
+            {
+                var recovered = result.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
+                Assert.Empty(publications);
+                if (mode == "different-publication") Assert.Equal(WorkExecutionDispositions.Blocked, recovered.Disposition);
+                else
+                {
+                    Assert.Equal("code-published", recovered.OutcomeCode);
+                    Assert.Equal(new string('a', 40), Assert.Single(recovered.Evidence).Value);
+                    Assert.Equal("work/retained", recovered.Output.GetProperty("SourceBranch").GetString());
+                }
+                return;
+            }
             if (mode == "missing-browser")
             {
                 Assert.False(result.Succeeded);
