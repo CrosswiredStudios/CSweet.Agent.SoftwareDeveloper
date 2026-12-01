@@ -37,6 +37,10 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     public Task Assigned_developer_resumes_after_the_inner_tool_iteration_limit() => RunAssignedAsync(true, "tool-limit");
 
     [Fact, Trait("Category", "AgentHarness")]
+    public Task Long_publication_evidence_reaches_review_with_a_bounded_ticket_comment() =>
+        RunAssignedAsync(true, "long-evidence");
+
+    [Fact, Trait("Category", "AgentHarness")]
     public Task Assigned_developer_checkpoints_and_continues_when_tool_limit_would_return_empty_stop() =>
         RunAssignedAsync(true, "empty-stop");
 
@@ -224,7 +228,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 return Task.FromResult(new GitWorkspaceSyncResult { Checkpoint = new(workspace, 1, digest) });
             })
             .RegisterCapability<InspectGitWorkspaceRequest, GitWorkspaceInspection>(GitWorkspaceCapabilities.Inspect,
-                (_, _) => Task.FromResult(new GitWorkspaceInspection(workspace, "Modified", true, [module], [])))
+                (_, _) => Task.FromResult(new GitWorkspaceInspection(workspace, "Modified", true,
+                    mode == "long-evidence" ? Enumerable.Range(0, 100).Select(i => $"src/{new string('a', 110)}/{i}.py").ToArray() : [module], [])))
             .RegisterCapability<PublishGitWorkspaceRequest, GitWorkspacePublication>(GitWorkspaceCapabilities.Publish, (r, _) =>
             {
                 publications.Add(r);
@@ -232,10 +237,20 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     "BranchOnly", "work/fixture", new string('b', 40), null, "Published"));
             })
             .RegisterCapability<CommentOnWorkItemRequest, WorkItemComment>(WorkManagementCapabilityNames.ItemComment,
-                (_, _) => Task.FromResult(Empty<WorkItemComment>()))
+                (request, _) => {
+                    Assert.InRange(request.Body.Length, 1, 8192);
+                    if (mode == "long-evidence")
+                    {
+                        Assert.Contains("Changed files: 100.", request.Body);
+                        Assert.True(request.Body.Length < 1500);
+                        Assert.Contains("Branch: `work/fixture`", request.Body);
+                        Assert.Contains(new string('b', 40), request.Body);
+                    }
+                    return Task.FromResult(Empty<WorkItemComment>());
+                })
             .RegisterCapability<CleanupGitWorkspaceRequest, GitWorkspaceCleanupResult>(GitWorkspaceCapabilities.Cleanup,
                 (_, _) => Task.FromResult(new GitWorkspaceCleanupResult(workspace, false, null)));
-        using var model = new DiagnosticClient(command, module, check, python, mode, () => savedFinalBatch);
+        using var model = new DiagnosticClient(command, module, check, python, mode == "long-evidence" ? null : mode, () => savedFinalBatch);
         var installation = Guid.NewGuid();
         var host = new AgentTestHost(new SoftwareDeveloperAgent(model), runtime, installationId: installation.ToString());
         var settings = new Dictionary<string, JsonElement> { ["llmProviderId"] = JsonSerializer.SerializeToElement(Guid.NewGuid().ToString()),

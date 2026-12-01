@@ -355,6 +355,10 @@ internal sealed partial class AssignedDevelopmentService(
                 $"Branch `{publication.BranchName}` was published, but no compatible review provider created a pull request.");
         }
 
+        var published = new DevelopmentStageOutput(
+            publication.RepositoryId, publication.Provider, publication.DeliveryKind, publication.BranchName,
+            publication.CommitSha, publication.PullRequestUrl, outcome.Summary, outcome.ChangedFiles, outcome.Validations);
+        await RememberPublishedCandidateAsync(item.Id, assignmentRevision, published, operationId, context, cancellationToken);
         await context.Platform.Work.CommentAsync(
             new CommentOnWorkItemRequest(
                 boardId,
@@ -377,17 +381,6 @@ internal sealed partial class AssignedDevelopmentService(
                 pullRequestUrl = publication.PullRequestUrl
             },
             cancellationToken);
-        var published = new DevelopmentStageOutput(
-            publication.RepositoryId,
-            publication.Provider,
-            publication.DeliveryKind,
-            publication.BranchName,
-            publication.CommitSha,
-            publication.PullRequestUrl,
-            outcome.Summary,
-            outcome.ChangedFiles,
-            outcome.Validations);
-        await RememberPublishedCandidateAsync(item.Id, assignmentRevision, published, operationId, context, cancellationToken);
         return published;
     }
 
@@ -468,8 +461,8 @@ owns superseding/cancelling the original and scheduling replacements; do not mar
 Read read_ticket_discussion again before publishing if new evidence suggests planning drift. A reply that
 asks a question or recommends replacement is not permission to resume the old description.
 
-Write blocker summaries and ticket questions as a teammate speaking to a person: explain what is missing or failed,
-what that prevents, and what help is needed in two or three plain-language sentences. Keep commands, exit codes,
+Write blocker summaries and ticket questions in two or three plain-language sentences. Lead with the action you need
+and cite one observation that explains what is blocked. Keep completion summaries to two short sentences. Keep commands, exit codes,
 and diagnostic output in validation evidence or a separate technical-details section. Do not claim installation
 was attempted or impossible, or attribute a network failure to permissions, unless actual results show that.
 
@@ -528,22 +521,32 @@ secrets, environment dumps, authorization-bearing URLs, and unbounded command ou
     private static string BuildEvidenceComment(
         SoftwareDevelopmentOutcome outcome,
         GitWorkspaceInspection inspection,
-        GitWorkspacePublication publication) =>
-        $"""
+        GitWorkspacePublication publication)
+    {
+        var details = $"""
 Implementation completed and validated.
 
 Summary: {outcome.Summary}
 
-Changed files:
-{string.Join(Environment.NewLine, inspection.ChangedFiles.Take(100).Select(x => $"- `{x}`"))}
-
-Validation:
-{string.Join(Environment.NewLine, outcome.Validations.Select(x => $"- `{x.Command}` passed (exit {x.ExitCode})"))}
+Changed files: {inspection.ChangedFiles.Count}. Passed checks: {outcome.Validations.Count}.
 {FindingResolutionLines(outcome)}
+""";
+        var reference = $"""
 Branch: `{publication.BranchName}`
 Commit: `{publication.CommitSha}`
 Pull request: {publication.PullRequestUrl}
 """;
+        const int commentLimit = 8192;
+        const string notice = "\n[Full validation evidence is retained with the publication.]\n";
+        var detailBudget = Math.Min(1000, commentLimit - reference.Length - notice.Length - 1);
+        if (details.Length > detailBudget)
+        {
+            var length = detailBudget;
+            if (char.IsHighSurrogate(details[length - 1])) length--;
+            details = details[..length] + notice;
+        }
+        return details + "\n" + reference;
+    }
 
     private static async Task TryRequestArchitectureSupportAsync(
         WorkExecutionAssignment assignment,
