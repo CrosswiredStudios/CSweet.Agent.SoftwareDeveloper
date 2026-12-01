@@ -42,6 +42,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
 
     [Theory, Trait("Category", "AgentHarness")]
     [InlineData("orphan-publication")]
+    [InlineData("correct-finding-report")]
+    [InlineData("new-assignment-branch")]
     [InlineData("different-publication")]
     public Task Unchanged_ticket_recovers_only_its_exact_published_commit(string mode) => RunAssignedAsync(true, mode);
 
@@ -106,7 +108,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     private async Task RunAssignedAsync(bool python, string? mode = null)
     {
         var command = python ? "python -m unittest" : "pnpm run typecheck";
-        var unchanged = mode is "orphan-publication" or "different-publication";
+        var unchanged = mode is "orphan-publication" or "different-publication" or "correct-finding-report" or "new-assignment-branch";
         var module = python ? "player.py" : "player.mjs";
         var check = python ? "test_scene.py" : "scene.mjs";
         var fixture = new Dictionary<string, string>
@@ -202,6 +204,14 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             AssignmentRevision = 1, Evidence = [], PriorOutcomes = [], Item = JsonSerializer.SerializeToElement(new {}),
             Input = JsonSerializer.SerializeToElement(new { allowedOutcomeCodes = new[] { "code-published", "blocked" } })
         };
+        if (mode == "correct-finding-report")
+        {
+            var reviewed = new string('b', 40);
+            assignment = assignment with { PriorOutcomes = [new(Guid.NewGuid(), Guid.NewGuid(),
+                WorkExecutionDispositions.Completed, "rejected", "The scene cannot construct the player.",
+                JsonSerializer.SerializeToElement(new { candidateCommitSha = reviewed, findings = new[] { "Correct the player return value." } }),
+                [new("commit", "Reviewed source", reviewed)], [])] };
+        }
         var states = new Dictionary<string, AgentOperatingStateResponse>();
         var savedFinalBatch = false;
         var saves = new List<(string Digest, string Metadata)>();
@@ -221,7 +231,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     r.ConditionCodes, r.DecisionFingerprint, r.OpenCommitmentCorrelations, r.AttentionReviewId, r.Payload,
                     (states.GetValueOrDefault(r.StateKey)?.Revision ?? 0) + 1, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow)))
             .RegisterCapability<PrepareGitWorkspaceRequest, GitWorkspaceResult>(GitWorkspaceCapabilities.Prepare, (_, _) => Task.FromResult(
-                new GitWorkspaceResult(workspace, item.Id, "/remote", item.Development.RepositoryId, "InternalGit", "BranchOnly", new string('a', 40), "Ready", false)))
+                new GitWorkspaceResult(workspace, item.Id, "/remote", item.Development.RepositoryId, "InternalGit", "BranchOnly", new string('a', 40), "Ready", false)
+                { BranchName = mode == "new-assignment-branch" ? "work/fixture" : null }))
             .RegisterCapability<GitWorkspaceSyncRequest, GitWorkspaceSyncResult>(PlatformGitWorkspaceClient.SyncCapability, (r, _) =>
             {
                 if (r.Direction == "pull") return Task.FromResult(new GitWorkspaceSyncResult(source.ToArray()));
@@ -237,7 +248,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             .RegisterCapability<InspectGitWorkspaceRequest, GitWorkspaceInspection>(GitWorkspaceCapabilities.Inspect,
                 (r, _) => Task.FromResult(unchanged ? new GitWorkspaceInspection(workspace, "Clean", false, [], []) {
                     History = r.IncludeHistory ? new(item.Development.RepositoryId, new string('a', 40),
-                        new string(mode == "orphan-publication" ? 'a' : 'c', 40), new string('b', 40),
+                        new string(mode == "different-publication" ? 'c' : 'a', 40), new string('b', 40),
                         "work/retained", "main", null, true, [], null) : null } : new GitWorkspaceInspection(workspace, "Modified", true,
                     mode == "long-evidence" ? Enumerable.Range(0, 100).Select(i => $"src/{new string('a', 110)}/{i}.py").ToArray() : [module], [])))
             .RegisterCapability<PublishGitWorkspaceRequest, GitWorkspacePublication>(GitWorkspaceCapabilities.Publish, (r, _) =>
@@ -249,6 +260,12 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             .RegisterCapability<CommentOnWorkItemRequest, WorkItemComment>(WorkManagementCapabilityNames.ItemComment,
                 (request, _) => {
                     Assert.InRange(request.Body.Length, 1, 8192);
+                    if (mode == "correct-finding-report")
+                    {
+                        Assert.Contains("aaaaaaaaaaaa", request.Body);
+                        Assert.InRange(request.Body.Length, 1, 400);
+                        Assert.DoesNotContain("[R1.1]", request.Body);
+                    }
                     if (mode == "long-evidence")
                     {
                         Assert.Contains("Changed files: 100.", request.Body);
@@ -260,7 +277,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 })
             .RegisterCapability<CleanupGitWorkspaceRequest, GitWorkspaceCleanupResult>(GitWorkspaceCapabilities.Cleanup,
                 (_, _) => Task.FromResult(new GitWorkspaceCleanupResult(workspace, false, null)));
-        using var model = new DiagnosticClient(command, module, check, python, unchanged || mode == "long-evidence" ? null : mode, () => savedFinalBatch);
+        using var model = new DiagnosticClient(command, module, check, python,
+            mode is "orphan-publication" or "different-publication" or "long-evidence" or "new-assignment-branch" ? null : mode, () => savedFinalBatch);
         var installation = Guid.NewGuid();
         var host = new AgentTestHost(new SoftwareDeveloperAgent(model), runtime, installationId: installation.ToString());
         var settings = new Dictionary<string, JsonElement> { ["llmProviderId"] = JsonSerializer.SerializeToElement(Guid.NewGuid().ToString()),
@@ -275,6 +293,14 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             if (unchanged)
             {
                 var recovered = result.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
+                if (mode == "new-assignment-branch")
+                {
+                    Assert.Single(publications);
+                    Assert.Equal("code-published", recovered.OutcomeCode);
+                    Assert.Equal("work/fixture", recovered.Output.GetProperty("SourceBranch").GetString());
+                    Assert.Equal(new string('b', 40), Assert.Single(recovered.Evidence).Value);
+                    return;
+                }
                 Assert.Empty(publications);
                 if (mode == "different-publication") Assert.Equal(WorkExecutionDispositions.Blocked, recovered.Disposition);
                 else
@@ -282,6 +308,11 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     Assert.Equal("code-published", recovered.OutcomeCode);
                     Assert.Equal(new string('a', 40), Assert.Single(recovered.Evidence).Value);
                     Assert.Equal("work/retained", recovered.Output.GetProperty("SourceBranch").GetString());
+                    if (mode == "correct-finding-report")
+                    {
+                        Assert.Equal(1, model.ReportCorrections);
+                        Assert.Contains("[R1.1] already-resolved", recovered.Summary);
+                    }
                 }
                 return;
             }
@@ -477,6 +508,24 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     new { requirement = "Inspect modules", verification = "Inspect project metadata" },
                     new { requirement = "Connect scene to player", verification = command },
                     new { requirement = "Deliver checked module", verification = "Verify saved receipt" } } });
+            else if (mode == "correct-finding-report")
+            {
+                if (calls is 3 or 5)
+                {
+                    yield return new(ChatRole.Assistant, "Submitted");
+                    yield break;
+                }
+                if (calls == 4)
+                {
+                    Assert.Contains(messages, m => m.Role == ChatRole.User && m.Text.Contains("checkpoint contains no changes"));
+                    ReportCorrections++;
+                }
+                Assert.True(calls is 2 or 4);
+                action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new { summary = "Verified the player return value.",
+                    changedFiles = Array.Empty<string>(), validations = new[] { new { command } },
+                    findingResolutions = new[] { new { findingId = "R1.1", resolution = calls == 2 ? "fixed" : "already-resolved",
+                        evidence = "The retained player returns 1 and the scene unit check covers it." } } }));
+            }
             else if (mode is "report-corrected" or "report-rejected")
             {
                 const string reportPath = ".csweet/outcome.json";

@@ -247,8 +247,20 @@ internal sealed partial class AssignedDevelopmentService(
         // A prior attempt's report must not satisfy this attempt after an incomplete model turn.
         File.Delete(Path.Combine(workspacePath, ".csweet", "outcome.json"));
         var hasRuntimeChecks = BrowserSmokeCheck.Required(item) || BrowserScenarioCheck.Required(item);
-        Task<SoftwareDevelopmentOutcome> ReadReportAsync(CancellationToken token) => ReadCheckpointedOutcomeAsync(
-            workspacePath, ct => context.Platform.Git.UploadAsync(workspace, assignmentRevision, ct), token, hasRuntimeChecks);
+        async Task<SoftwareDevelopmentOutcome> ReadReportAsync(CancellationToken token)
+        {
+            var report = await ReadCheckpointedOutcomeAsync(workspacePath,
+                ct => context.Platform.Git.UploadAsync(workspace, assignmentRevision, ct), token, hasRuntimeChecks);
+            if (report.FindingResolutions?.Any(finding => finding.Resolution == FindingResolutionKinds.Fixed) == true)
+            {
+                var checkpoint = await context.Platform.Git.InspectAsync(new(workspace.WorkspaceId, assignmentRevision), token);
+                if (!checkpoint.HasChanges)
+                    throw new ImplementationOutcomeException("The checkpoint contains no changes for the findings marked fixed. " +
+                        "Check the retained code and cite evidence for each finding. Use already-resolved for a correction present before this attempt, " +
+                        "disputed for an incorrect finding, or needs-decision for an unresolved decision.");
+            }
+            return report;
+        }
         var session = await harness.CreateSessionAsync(cancellationToken);
         SoftwareDevelopmentOutcome? outcome;
         try
@@ -295,7 +307,7 @@ internal sealed partial class AssignedDevelopmentService(
             ArgumentNullException.ThrowIfNull(repaired);
             return repaired;
         }, cancellationToken, submission.VerifyAsync);
-        await context.Platform.Git.UploadAsync(workspace, assignmentRevision, cancellationToken);
+        var finalCheckpoint = await context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, cancellationToken);
         if (outcome.Validations.Count == 0 ||
             outcome.Validations.Any(x => !x.Succeeded || x.ExitCode != 0))
         {
@@ -318,8 +330,18 @@ internal sealed partial class AssignedDevelopmentService(
                 CandidateSubmissions(priorOutcomes, workspace.BaseCommitSha), managerDirections.Count > 0))
             {
                 case NoChangeReworkDecision.Resubmit resubmit:
+                    // Validation can change and restore files across checkpoints. Git can then
+                    // have a newer tip with the same tree. Publish that verified tip for review.
+                    if (workspace.BranchName is { } branch && branch != resubmit.Candidate.SourceBranch ||
+                        Directory.Exists(Path.Combine(workspacePath, ".git")) && finalCheckpoint.Digest != resubmit.Candidate.CommitSha)
+                    {
+                        outcome = outcome with { Summary = resubmit.Candidate.Summary, ChangedFiles = [] };
+                        break;
+                    }
                     await context.Platform.Work.CommentAsync(
-                        new CommentOnWorkItemRequest(boardId, item.Id, resubmit.Summary, EventKey(operationId, "resubmit")),
+                        new CommentOnWorkItemRequest(boardId, item.Id,
+                            $"Resubmitted the verified commit `{Short(resubmit.Candidate.CommitSha)}` for review. {Excerpt(outcome.Summary, 280)}",
+                            EventKey(operationId, "resubmit")),
                         cancellationToken);
                     await context.Platform.Git.CleanupAsync(
                         new CleanupGitWorkspaceRequest(workspace.WorkspaceId, assignmentRevision, RetainOnFailure: true),
