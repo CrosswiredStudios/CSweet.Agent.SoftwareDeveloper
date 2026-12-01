@@ -252,6 +252,28 @@ internal sealed partial class AssignedDevelopmentService
         }
     }
 
+    private static async Task<DevelopmentStageOutput?> ReadUnchangedPublicationAsync(GitWorkspaceResult workspace,
+        long assignmentRevision, AgentRuntimeContext context, CancellationToken token)
+    {
+        // A prior process may have published successfully and lost its acknowledgement before recording local evidence.
+        try
+        {
+            var inspection = await context.Platform.Git.InspectAsync(new(workspace.WorkspaceId, assignmentRevision)
+                { IncludeHistory = true, HistoryLimit = 1 }, token);
+            if (inspection.WorkspaceId != workspace.WorkspaceId || inspection.HasChanges || inspection.History is not { } history ||
+                history.RepositoryId != workspace.RepositoryId || workspace.BaseCommitSha is not { Length: 40 or 64 } sha ||
+                !sha.All(Uri.IsHexDigit) || !string.Equals(history.AssignedCommitSha, sha, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(history.PublicationCommitSha, sha, StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(history.PublicationBranch)) return null;
+            return new(workspace.RepositoryId, workspace.Provider, workspace.DeliveryKind, history.PublicationBranch,
+                sha, null, "", [], []);
+        }
+        catch (PlatformCapabilityException)
+        {
+            return null; // A missing or inaccessible publication still requires a decision.
+        }
+    }
+
     internal static DevelopmentStageOutput? ParseEvidenceComment(string? authorKind, string? body, GitWorkspaceResult workspace)
     {
         if (authorKind != "AgentInstallation" || body is null ||
