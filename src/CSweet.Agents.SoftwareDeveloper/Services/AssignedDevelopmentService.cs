@@ -186,6 +186,24 @@ internal sealed partial class AssignedDevelopmentService(
         var workspace = await PrepareWorkspaceAsync(item.Id, assignmentRevision,
             EventKey(operationId, "prepare"), context, cancellationToken);
         var workspacePath = DevelopmentWorkspaceService.ValidateDevelopmentWorkspace(workspace.Path, requireFiles: true);
+        // On a retry, answer missed directed questions with the broker's retained verifier receipts.
+        if (workspace.ResumeSummary is { } checkpointSummary && context.Identity is { } identity &&
+            Guid.TryParse(context.InstallationId, out var installation))
+        {
+            foreach (var question in discussion.CurrentThread.Where(c => TicketConversations.Discussion.NeedsReply(
+                c, discussion.CurrentThread, identity.DisplayName, installation)).Take(2))
+            {
+                try
+                {
+                    await TicketConversations.Discussion.RespondAsync(new(boardId, item.Id, question.Id, question.Revision, true),
+                        context, ct => _chatClients.CreateAsync(context, ct, ModelCallKinds.Discussion), cancellationToken, checkpointSummary);
+                }
+                catch (Exception error) when (error is PlatformCapabilityException or HttpRequestException)
+                {
+                    _logger.LogWarning("The directed ticket reply is still pending. Discussion recovery can resume it.");
+                }
+            }
+        }
         await BrowserDeliveryRecipe.PrepareGuidanceAsync(workspacePath, cancellationToken);
 
         // Assigned coding and validation use the confined agent runtime workspace.
@@ -210,6 +228,8 @@ internal sealed partial class AssignedDevelopmentService(
         var workflow = await DevelopmentWorkflow.LoadAsync(workspacePath,
             $"development/execution/{workspace.WorkspaceId:N}/{assignmentRevision}/{item.PlanningRevision}", item.Id, context, cancellationToken);
         workflow.BindAttempt(operationId);
+        if (workspace.ResumeSummary is { } resumed && resumed.SourceFingerprint == WorkspaceValidation.SourceFingerprint(workspacePath))
+            workflow.ReconcileVerifiedChecks(resumed);
         shell.AfterCommand = workflow.ObserveCommandAsync;
         workflow.VerifyPlannedSteps = (plan, focused, token) => PlannedVerification.RunAsync(plan, workspacePath, progress, shell,
             ct => context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, ct,
