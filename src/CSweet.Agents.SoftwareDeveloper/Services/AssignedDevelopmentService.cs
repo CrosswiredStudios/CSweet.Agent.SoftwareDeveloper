@@ -309,7 +309,8 @@ internal sealed partial class AssignedDevelopmentService(
 
         ArgumentNullException.ThrowIfNull(outcome);
         var submission = new BrowserSubmission(workspacePath, progress.Validations, shell, browser, scenarios,
-            BrowserSmokeCheck.Required(item), BrowserScenarioCheck.Required(item));
+            BrowserSmokeCheck.Required(item), BrowserScenarioCheck.Required(item),
+            PlannedVerification.RequiredPackageChecks(item.Planning?.Requirements ?? item.Delivery?.Requirements ?? item.Development?.Requirements ?? []));
         outcome = await progress.Validations.VerifyWithRepairAsync(outcome, shell, workspacePath, async (failed, token) =>
         {
             await context.Platform.Git.UploadAsync(workspace, assignmentRevision, token);

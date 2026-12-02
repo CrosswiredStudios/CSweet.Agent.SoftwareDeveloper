@@ -27,6 +27,44 @@ public sealed class BrowserDeliveryRecipeTests
         """;
 
     [ChromiumFact]
+    public async Task Input_cases_measure_click_armed_enter_and_idle_on_separate_pages()
+    {
+        var location = Directory.CreateTempSubdirectory("csweet-input-cases-");
+        try
+        {
+            await BrowserDeliveryRecipe.PrepareGuidanceAsync(location.FullName, CancellationToken.None);
+            await File.WriteAllTextAsync(Path.Combine(location.FullName, "index.html"), """
+                <canvas tabindex="0"></canvas><script>
+                const canvas = document.querySelector('canvas');
+                let armed = false;
+                window.launches = 0;
+                canvas.onpointermove = () => {armed = true; canvas.focus();};
+                canvas.onpointerdown = e => {if(e.isTrusted && !window.launches) window.launches++;};
+                canvas.onkeydown = e => {if(armed && e.isTrusted && e.key === 'Enter' && !window.launches) window.launches++;};
+                </script>
+                """);
+            await File.WriteAllTextAsync(Path.Combine(location.FullName, "cases.mjs"), """
+                import assert from 'node:assert/strict';
+                import {measureBrowserInputs} from './.csweet/browser-record.mjs';
+                const move = {type:'move',x:20,y:20}, key = {type:'key',key:'Enter'};
+                const cases = [{name:'click',inputs:[{...move,type:'click'}, key]}, {name:'enter',inputs:[move,key]}, {name:'idle',inputs:[move]}];
+                const values = await measureBrowserInputs(new URL('./index.html',import.meta.url).href,cases,
+                    async send => (await send('Runtime.evaluate',{expression:'window.launches',returnByValue:true})).result.value);
+                assert.deepEqual(values.map(x=>[x.name,x.before,x.after]),[['click',0,1],['enter',0,1],['idle',0,0]]);
+                """);
+            var start = new ProcessStartInfo("node", "cases.mjs") { WorkingDirectory = location.FullName, UseShellExecute = false,
+                CreateNoWindow = true, RedirectStandardError = true };
+            start.Environment["CHROMIUM_PATH"] = ChromiumFactAttribute.Executable;
+            using var process = Process.Start(start)!;
+            var errors = process.StandardError.ReadToEndAsync();
+            try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(90)); }
+            finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
+            Assert.True(process.ExitCode == 0, await errors);
+        }
+        finally { location.Delete(true); }
+    }
+
+    [ChromiumFact]
     public async Task Animated_page_exports_its_actual_record_and_missing_record_has_a_deadline()
     {
         var root = Directory.CreateTempSubdirectory("csweet-export-test-");

@@ -5,8 +5,52 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
+// Snapshot each case on its own loaded page. The caller asserts the returned application state
+// and may persist all cases as one candidate artifact. A click or key is delivered through CDP.
+export async function measureBrowserInputs(pageUrl, cases, snapshot, prepare = async () => {}) {
+  const records = [];
+  for (const { name, inputs } of cases) {
+    records.push(await withBrowserPage(pageUrl, async send => {
+      await prepare(send);
+      const before = await snapshot(send);
+      for (const input of inputs) {
+        if (input.type === 'move' || input.type === 'click') {
+          const point = { x: input.x, y: input.y };
+          await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+          if (input.type === 'click') {
+            await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', clickCount: 1 });
+            await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
+          }
+        } else if (input.type === 'key') {
+          const key = { key: input.key, code: input.code ?? input.key };
+          await send('Input.dispatchKeyEvent', { type: 'keyDown', ...key });
+          await send('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+        } else throw new Error('Unknown browser input: ' + input.type);
+      }
+      return { name, before, after: await snapshot(send) };
+    }));
+  }
+  return records;
+}
+
 // Return the JSON that this page actually emitted, using one browser and one wall-clock deadline.
 export async function readBrowserRecord(pageUrl, elementId, timeoutMs = 45000) {
+  return withBrowserPage(pageUrl, async (send, signal) => {
+    for (;;) {
+      const evaluation = await send('Runtime.evaluate', {
+        expression: 'document.getElementById(' + JSON.stringify(elementId) + ')?.textContent',
+        returnByValue: true
+      });
+      if (evaluation.exceptionDetails) throw new Error('Chromium could not read the record element.');
+      const value = evaluation.result.value;
+      if (typeof value === 'string' && value.trim()) return JSON.parse(value);
+      await delay(100, undefined, { signal });
+    }
+  }, timeoutMs, 'waiting for a JSON record in #' + elementId);
+}
+
+// Each case owns its page, focus and event history. The caller supplies the actual assertions.
+export async function withBrowserPage(pageUrl, run, timeoutMs = 45000, action = 'running browser assertions') {
   const executable = process.env.CHROMIUM_PATH || process.env.CHROME_BIN;
   if (!executable) throw new Error('Set CHROMIUM_PATH to the installed Chromium executable.');
   const profile = await mkdtemp(join(tmpdir(), 'csweet-record-'));
@@ -68,20 +112,20 @@ export async function readBrowserRecord(pageUrl, elementId, timeoutMs = 45000) {
     phase = 'attaching to the scenario tab';
     const { sessionId } = await command('Target.attachToTarget', { targetId, flatten: true });
     phase = 'navigating the scenario tab';
-    const navigation = await command('Page.navigate', { url: pageUrl }, sessionId);
-    if (navigation.errorText) throw new Error('Chromium navigation failed: ' + navigation.errorText);
-
-    phase = 'waiting for a JSON record in #' + elementId;
-    for (;;) {
-      const evaluation = await command('Runtime.evaluate', {
-        expression: 'document.getElementById(' + JSON.stringify(elementId) + ')?.textContent',
-        returnByValue: true
-      }, sessionId);
-      if (evaluation.exceptionDetails) throw new Error('Chromium could not read the record element.');
-      const value = evaluation.result.value;
-      if (typeof value === 'string' && value.trim()) return JSON.parse(value);
-      await delay(100, undefined, { signal });
-    }
+    await command('Page.enable', {}, sessionId);
+    const events = on(socket, 'message', { signal });
+    try {
+      const navigation = await command('Page.navigate', { url: pageUrl }, sessionId);
+      if (navigation.errorText) throw new Error('Chromium navigation failed: ' + navigation.errorText);
+      for await (const [event] of events) {
+        const message = JSON.parse(event.data);
+        if (message.sessionId === sessionId && message.method === 'Page.loadEventFired') break;
+      }
+    } finally { await events.return(); }
+    phase = action;
+    signal.throwIfAborted();
+    const aborted = once(signal, 'abort').then(() => { throw signal.reason; });
+    return await Promise.race([aborted, run((method, params = {}) => command(method, params, sessionId), signal)]);
   } catch (error) {
     throw signal.aborted ? signal.reason : error;
   } finally {

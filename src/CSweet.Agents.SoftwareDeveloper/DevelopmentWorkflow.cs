@@ -19,6 +19,8 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
         Use this single short plan; do not maintain another parallel todo list or start a planning-agent round trip.
         Reuse a retained plan. It is context, not authority or proof: current ticket scope and executed checks win.
         Implement the plan, run the smallest required checks, then write the outcome and return control.
+        For a feature, locate the entry point, the closest existing behavior and its focused check together.
+        As soon as you can implement one testable change, make it. Read additional files to answer a specific open question.
         The controller reviews progress automatically after eight workspace operations; do not stop useful work
         to satisfy an operation counter. Use review_execution_progress when the current step or next action changes.
         New relevant source inspection is useful progress too. Slow inference is never a stall.
@@ -40,6 +42,7 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
     private readonly HashSet<string> _commands = new(StringComparer.Ordinal);
     private readonly HashSet<string> _observedCommands = new(StringComparer.Ordinal);
     private readonly HashSet<string> _inspections = new(StringComparer.Ordinal);
+    private readonly Queue<string> _recentReads = new();
     private readonly Dictionary<string, int> _edits = new(StringComparer.Ordinal);
     private int _operations, _stalledReviews, _newEvidence, _newContext;
     private string? _lastReview;
@@ -87,6 +90,7 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
         options.ChatOptions.Tools ??= [];
         options.ChatOptions.Tools.Add(AIFunctionFactory.Create(RecordPlanAsync, "record_execution_plan"));
         options.ChatOptions.Tools.Add(AIFunctionFactory.Create(ReviewAsync, "review_execution_progress"));
+        options.ChatOptions.Tools.Add(AIFunctionFactory.Create(new SourceInspection(root).SearchAsync, "search_source_context"));
         options.ChatOptions.Tools.Add(AIFunctionFactory.Create(ReportInfrastructureAsync, "report_infrastructure_blocker"));
         // The framework normally asks the provider for a closing sentence with tools disabled.
         // Yield locally at that boundary, after all results are in history and all tool callbacks finished.
@@ -110,6 +114,9 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
     {
         plan = Plan,
         progress = _lastReview,
+        lastVerified = Budget.LastVerified,
+        outstandingFailure = Budget.LastFailureResolved ? null : Budget.LastFailure,
+        recentReads = _recentReads.ToArray(),
         instruction = "Retained plan is context only. Inspect retained files, recheck previously unavailable infrastructure once, and resume unfinished work. Revalidate current source before publication."
     });
 
@@ -141,18 +148,37 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
                 PeakToolIteration = Math.Max(Budget.PeakToolIteration, _toolIteration) };
             var name = invocation.Function.Name;
             var workspace = name.StartsWith("file_access_", StringComparison.Ordinal) || name is "execute_workspace_command" or "execute_workspace_commands";
-            var inspection = name is "file_access_read" or "file_access_read_lines" or "file_access_ls" or "file_access_grep";
+            var inspection = name is "file_access_read" or "file_access_read_lines" or "file_access_ls" or "file_access_grep" or "search_source_context";
+            workspace |= inspection;
             if (workspace && !inspection && Plan is null)
             {
                 // A plan protects edits; initial inspection is allowed. Never turn several calls
                 // from one parallel model response into several ignored warnings or a terminal failure.
                 return "No edit/command ran. First call record_execution_plan with three to five acceptance-linked steps. File inspection is available before planning.";
             }
-            var result = await next(invocation, token);
+            object? result;
+            try { result = await next(invocation, token); }
+            catch (Exception error) when (name == "file_access_replace_lines" &&
+                System.Text.RegularExpressions.Regex.IsMatch(error.GetBaseException().Message,
+                    @"^line_number -?\d+ is out of range \(file has \d+ lines\)\.?$"))
+            {
+                return error.GetBaseException().Message + " Read the numbered source and retry with one-based line_number values. The first line is 1.";
+            }
             if (workspace)
             {
                 _operations++;
-                if (inspection && _inspections.Add(name + ":" + JsonSerializer.Serialize(invocation.Arguments))) _newContext++;
+                if (inspection && _inspections.Add(name + ":" + JsonSerializer.Serialize(invocation.Arguments)))
+                {
+                    _newContext++;
+                    if (invocation.Arguments.TryGetValue("fileName", out var readPath) && readPath?.ToString() is { Length: > 0 and <= 512 } pathRead)
+                    {
+                        if (_recentReads.Count == 12) _recentReads.Dequeue();
+                        var range = invocation.Arguments.TryGetValue("startLine", out var line) ? $" from line {line}" : "";
+                        _recentReads.Enqueue(pathRead + range);
+                    }
+                }
+                if (name == "file_access_read" && WorkspaceProgress.OutputCharacters(result) is > 12000 and var size)
+                    result = SourceOverview(result, size);
                 if (name is "file_access_write" or "file_access_replace" or "file_access_replace_lines" or "file_access_delete" &&
                     invocation.Arguments.TryGetValue("fileName", out var path) && path?.ToString() is { Length: > 0 } file)
                 {
@@ -212,12 +238,39 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
         return "Next action retained. Automatic progress checks do not require another review-tool call or treat todo status as executed evidence.";
     }
 
+    private static string SourceOverview(object? result, int size)
+    {
+        var content = result is TextContent text ? text.Text : result?.ToString();
+        var preview = new StringBuilder($"File has {size} characters. Use search_source_context with several symbols for numbered matches and surrounding code in one call, or file_access_read_lines for a known range.\n");
+        using var reader = new StringReader(content ?? "");
+        int number = 0;
+        var tail = new Queue<string>();
+        while (reader.ReadLine() is { } line)
+        {
+            number++;
+            var trimmed = line.TrimStart();
+            if (number > 8 && !System.Text.RegularExpressions.Regex.IsMatch(trimmed,
+                @"^(?:(?:export|async|public|private|internal|static|default|abstract|sealed)\s+)*(?:class|interface|enum|type|function|const|def|func|fn|struct|record)\s+"))
+                continue;
+            var excerpt = $"{number}: {trimmed[..Math.Min(trimmed.Length, 128)]}\n";
+            if (preview.Length < 2200) preview.Append(excerpt);
+            else
+            {
+                if (tail.Count == 12) tail.Dequeue();
+                tail.Enqueue(excerpt);
+            }
+        }
+        foreach (var excerpt in tail) preview.Append(excerpt);
+        return preview.ToString();
+    }
+
     private async Task<string> EvaluateProgressAsync(CancellationToken token)
     {
         string? verification = null;
         if (++_reviewWindows % 2 == 0 && VerifyPlannedSteps is not null)
             verification = await VerifyPlannedSteps(Plan!, false, token);
         var current = WorkspaceValidation.SourceFingerprint(root);
+        var inspectionOnly = current == _source && _newContext > 0 && _newEvidence == 0;
         var churn = _edits.Values.Any(n => n >= 4) && _newEvidence == 0;
         var progressed = current != _source || _newEvidence > 0 || _newContext > 0;
         _stalledReviews = progressed ? 0 : _stalledReviews + 1;
@@ -229,6 +282,8 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
         if (verification is not null) return verification + "\nAct on the first failing check, or finalize if all required checks now pass.";
         if (progressed && churn)
             return "Source progress observed, with repeated edits to one file and no new check evidence. Run the focused check for that change next; continue editing only for a concrete defect or unmet requirement. Finalize when required checks pass.";
+        if (inspectionOnly)
+            return "Only inspection has advanced. Use the locations already identified to make the first testable change or run the focused check for this requirement. If you still need a read, target the specific missing fact.";
         return progressed ? "Executed progress observed. Continue the next planned action; finalize when required checks pass."
             : "No new source, check or inspection evidence. Focus the next window on the unmet requirement or concrete failure. Reuse passing work; report infrastructure gaps instead of probing again.";
     }

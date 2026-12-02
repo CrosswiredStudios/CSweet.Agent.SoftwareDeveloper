@@ -37,6 +37,20 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     public Task Assigned_developer_resumes_after_the_inner_tool_iteration_limit() => RunAssignedAsync(true, "tool-limit");
 
     [Fact, Trait("Category", "AgentHarness")]
+    public Task Prism_Breaker_large_read_reaches_targeted_lines_and_verified_publication() =>
+        RunAssignedAsync(true, "large-read");
+
+    [Fact, Trait("Category", "AgentHarness")]
+    public Task Prism_Breaker_line_zero_returns_to_the_model_for_a_verified_edit() =>
+        RunAssignedAsync(true, "line-zero");
+
+    [Theory, Trait("Category", "AgentHarness")]
+    [InlineData("queue-cleared")]
+    [InlineData("queue-still-busy")]
+    public Task Prism_Breaker_queue_contention_resumes_or_returns_retryable_work(string mode) =>
+        RunAssignedAsync(true, mode);
+
+    [Fact, Trait("Category", "AgentHarness")]
     public Task Long_publication_evidence_reaches_review_with_a_bounded_ticket_comment() =>
         RunAssignedAsync(true, "long-evidence");
 
@@ -90,6 +104,10 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         RunWithBrowserAsync(BrowserDeliveryRecipeTests.ChromiumFactAttribute.Executable!, "submit-broken");
 
     [BrowserDeliveryRecipeTests.ChromiumFact, Trait("Category", "AgentHarness")]
+    public Task Prism_Breaker_submission_cannot_omit_the_failing_ticket_command() =>
+        RunWithBrowserAsync(BrowserDeliveryRecipeTests.ChromiumFactAttribute.Executable!, "submit-omitted");
+
+    [BrowserDeliveryRecipeTests.ChromiumFact, Trait("Category", "AgentHarness")]
     public Task Static_submission_runs_declared_browser_check_without_a_lockfile_or_build() =>
         RunWithBrowserAsync(BrowserDeliveryRecipeTests.ChromiumFactAttribute.Executable!, "submit-static");
 
@@ -118,7 +136,9 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             [module] = python ? "# initial module" : "// initial module"
         };
         if (unchanged) fixture[module] = "def create_player(): return 1\n";
-        var submission = mode is "submit-restored" or "submit-broken";
+        if (mode == "large-read") fixture["scenario-loader.ts"] = string.Concat(Enumerable.Repeat("// scene\n", 18000)) + "const launchGate = false;";
+        if (mode == "line-zero") fixture[module] += string.Concat(Enumerable.Repeat("\n# retained source", 3955));
+        var submission = mode is "submit-restored" or "submit-broken" or "submit-omitted";
         var browserTest = submission || mode is "browser" or "missing-browser" or "submit-static";
         if (!python)
         {
@@ -131,6 +151,14 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 scripts = new { typecheck = OperatingSystem.IsWindows() ? $"call \"{executable}\" scene.mjs" : $"\"{executable}\" scene.mjs",
                     build = OperatingSystem.IsWindows() ? $"call \"{executable}\" build.cjs" : $"\"{executable}\" build.cjs" } });
             fixture["pnpm-lock.yaml"] = "lockfileVersion: '9.0'\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\nimporters:\n  .: {}\n";
+            if (mode == "submit-omitted")
+            {
+                var manifest = System.Text.Json.Nodes.JsonNode.Parse(fixture["package.json"])!;
+                manifest["scripts"]!["test:ball-launch"] = OperatingSystem.IsWindows()
+                    ? $"call \"{executable}\" launch-check.cjs" : $"\"{executable}\" launch-check.cjs";
+                fixture["package.json"] = manifest.ToJsonString();
+                fixture["launch-check.cjs"] = "console.error('armed Enter did not launch'); process.exit(1);";
+            }
         }
         if (browserTest)
         {
@@ -197,6 +225,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             { Verifications = [new("browser-smoke"), new("browser-interaction") { CriterionIndexes = [0] }] } };
         if (submission || mode == "submit-static") item = item with { Planning = new WorkItemPlanningSpecification([], ["Display the startup canvas"])
             { Verifications = [new("browser-smoke") { RequireCanvas = true }] } };
+        if (mode == "submit-omitted") item = item with { Planning = item.Planning! with {
+            Requirements = ["Verification: `pnpm run build` exits 0. `pnpm run test:ball-launch` exits 0 only when both input cases pass."] } };
         var assignment = Empty<WorkExecutionAssignment>() with
         {
             Scope = "Task", SprintId = Guid.NewGuid(), SprintExecutionId = Guid.NewGuid(), PolicyRevisionId = Guid.NewGuid(),
@@ -289,6 +319,13 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             AgentWorkResult result;
             try { result = await host.ExecuteCapabilityAsync(WorkManagementCapabilityNames.ExecutionRun, assignment); }
             finally { output.WriteLine(model.LastCheck); }
+            if (mode == "queue-still-busy")
+            {
+                Assert.False(result.Succeeded);
+                Assert.True(result.Retryable);
+                Assert.Empty(publications);
+                return;
+            }
             output.WriteLine($"{command}: first diagnostic at model call {model.DiagnosticCall}, {model.DiagnosticMs} ms from first edit; checkpoint saves {saves.Count}.");
             if (unchanged)
             {
@@ -329,10 +366,10 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             if (submission)
             {
                 Assert.True(model.SawEarlyEvidence, model.LastCheck);
-                if (mode == "submit-broken")
+                if (mode is "submit-broken" or "submit-omitted")
                 {
                     var failure = result.Error ?? result.Value?.ToString() ?? "";
-                    Assert.Contains("final-page-fault", failure);
+                    Assert.Contains(mode == "submit-broken" ? "final-page-fault" : "test:ball-launch", failure);
                     Assert.Contains("exited 1", failure);
                     Assert.Empty(publications);
                 }
@@ -421,7 +458,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             }
             var validation = Assert.Single(Assert.Single(publications).Validations!);
             Assert.True(validation.Command == command && validation.Succeeded && validation.ExitCode == 0);
-            if (mode == "record-export") return; // The single publication carries the successful live record check.
+            if (mode is "record-export" or "large-read" or "line-zero" or "queue-cleared") return; // The single publication carries the successful check.
             if (mode is "tool-limit" or "empty-stop")
             {
                 if (mode == "empty-stop")
@@ -607,7 +644,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                         changedFiles = new[] { module }, validations = new[] { new { command, succeeded = true, exitCode = 0 } } }));
                 else { yield return new(ChatRole.Assistant, "Complete"); yield break; }
             }
-            else if (mode is "submit-restored" or "submit-broken")
+            else if (mode is "submit-restored" or "submit-broken" or "submit-omitted")
             {
                 if (calls == 2) action = Write("index.html", "<title>Startup</title><canvas></canvas>");
                 else if (calls == 3) action = Call("execute_workspace_command", new { command });
@@ -637,6 +674,55 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 else if (calls == 3) action = Call("execute_workspace_command", new { command });
                 else if (calls == 4) action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new { summary = "Verified live record",
                     changedFiles = new[] { "index.html" }, validations = new[] { new { command } } }));
+                else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
+            }
+            else if (mode is "line-zero" or "queue-cleared" or "queue-still-busy")
+            {
+                if (calls == 2 || (mode == "queue-still-busy" && calls > 2))
+                {
+                    if (mode != "line-zero") throw new InvalidOperationException(
+                        "The MCP service rejected the request: The inference queue is full or this work already has an active request.");
+                    action = Call("file_access_replace_lines", new { fileName = module, edits = new[] {
+                        new { line_number = 1, new_line = "# partial edit must not persist\n" }, new { line_number = 0, new_line = "wrong" } } });
+                }
+                else if (calls == 3)
+                {
+                    if (mode == "line-zero")
+                    {
+                        Assert.Contains("3956 lines", observed);
+                        Assert.Contains("one-based", observed);
+                    }
+                    action = Call("search_source_context", new { fileName = module, terms = new[] { "initial", "module" } });
+                }
+                else if (calls == 4)
+                {
+                    Assert.Contains("1: # initial module", observed);
+                    action = Call("file_access_replace_lines", new { fileName = module, edits = new[] { new { line_number = 1, new_line = "def create_player(): return 1\n" } } });
+                }
+                else if (calls == 5) action = Call("execute_workspace_command", new { command });
+                else if (calls == 6) action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
+                    summary = "Verified corrected edit", changedFiles = new[] { module }, validations = new[] { new { command } }
+                }));
+                else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
+            }
+            else if (mode == "large-read")
+            {
+                if (calls == 2) action = Call("file_access_read", new { fileName = "scenario-loader.ts" });
+                else if (calls == 3)
+                {
+                    Assert.Contains("file_access_read_lines", observed);
+                    Assert.Contains("18001: const launchGate", observed);
+                    action = Call("file_access_read_lines", new { fileName = "scenario-loader.ts", startLine = 18001, endLine = 18001 });
+                }
+                else if (calls == 4)
+                {
+                    Assert.Contains("launchGate", observed);
+                    action = Write(module, "def create_player(): return 1\n");
+                }
+                else if (calls == 5) action = Call("execute_workspace_command", new { command });
+                else if (calls == 6) action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
+                    summary = "Verified targeted repair", changedFiles = new[] { module }, validations = new[] { new { command } }
+                }));
                 else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
             }
             else if (mode == "submit-static")

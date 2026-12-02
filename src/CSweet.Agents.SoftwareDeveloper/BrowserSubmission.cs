@@ -5,10 +5,15 @@ namespace CSweet.Agents.SoftwareDeveloper;
 
 /// <summary>Run the submitted browser candidate's checks in dependency order before publication.</summary>
 internal sealed class BrowserSubmission(string root, WorkspaceValidation validation, BoundedWorkspaceShell shell,
-    BrowserSmokeCheck.Session smoke, BrowserScenarioCheck.Session scenarios, bool requireSmoke, bool requireScenarios)
+    BrowserSmokeCheck.Session smoke, BrowserScenarioCheck.Session scenarios, bool requireSmoke, bool requireScenarios,
+    IReadOnlyList<string> requiredPackageChecks)
 {
     internal async Task<SoftwareDevelopmentOutcome> VerifyAsync(SoftwareDevelopmentOutcome candidate, CancellationToken token)
     {
+        var submitted = candidate.Validations.Select(check => check.Command.Trim()).ToHashSet(StringComparer.Ordinal);
+        candidate = candidate with { Validations = [.. candidate.Validations,
+            .. requiredPackageChecks.Where(command => !submitted.Contains(command))
+                .Select(command => new SoftwareDevelopmentValidation(command, false, -1))] };
         if (!requireSmoke && !requireScenarios)
         {
             var checkedProject = await validation.VerifyAsync(candidate, shell, root, token);

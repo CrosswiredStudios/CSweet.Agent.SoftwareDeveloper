@@ -83,8 +83,29 @@ internal sealed class WorkspaceProgress(Guid itemId, Func<object, CancellationTo
         return output.ToString();
     }
 
-    internal async Task<string> RunShellAsync(BoundedWorkspaceShell shell, string command, CancellationToken token) =>
-        (await RunShellCoreAsync(shell, command, token)).Output;
+    private readonly SourceInspection? inspection = workspacePath is null ? null : new(workspacePath);
+    private readonly Dictionary<string, (string Source, string Output)> lookups = new(StringComparer.Ordinal);
+
+    internal async Task<string> RunShellAsync(BoundedWorkspaceShell shell, string command, CancellationToken token)
+    {
+        var source = inspection is null ? null : await inspection.ReadLookupAsync(command, token);
+        if (source is not null)
+            lock (_sync)
+                if (lookups.TryGetValue(command, out var cached) && cached.Source == source.Digest)
+                    return "Reused this lookup on unchanged source. Use search_source_context to get several symbols and adjacent lines together.\n" + cached.Output;
+        var result = await RunShellCoreAsync(shell, command, token);
+        if (source is null || !result.Succeeded || result.Output.Length > 8192 ||
+            (await inspection!.ReadLookupAsync(command, token))?.Digest != source.Digest) return result.Output;
+        var output = result.Output;
+        if (source.Term.Length > 0)
+            output += "\nSource context:\n" + SourceInspection.Context(source.Text, [source.Term], 1, token);
+        lock (_sync)
+        {
+            if (lookups.Count >= 12 && !lookups.ContainsKey(command)) lookups.Remove(lookups.Keys.First());
+            lookups[command] = (source.Digest, output);
+        }
+        return output;
+    }
 
     internal async Task<(string Output, bool Succeeded, int ExitCode)> RunShellCoreAsync(BoundedWorkspaceShell shell, string command, CancellationToken token)
     {
