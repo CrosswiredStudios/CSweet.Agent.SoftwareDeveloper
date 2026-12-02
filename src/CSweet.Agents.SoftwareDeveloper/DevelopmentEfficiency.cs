@@ -9,6 +9,8 @@ internal static class DevelopmentEfficiency
 {
     internal const string Instructions = """
         Keep implementation and validation proportional to this ticket's changed behavior and risk.
+        For a known large source file, group the relevant symbols into one search_source_context call.
+        Use its numbered excerpts for the edit. Line edits start at 1. Inspect another range only when the returned code is insufficient.
         First inspect the retained source and dependency results; reuse work that already satisfies a criterion.
         For a small dependency/configuration ticket, inspect relevant metadata together, make the minimal edits,
         and use execute_workspace_commands for a short ordered install/check sequence in one tool call.

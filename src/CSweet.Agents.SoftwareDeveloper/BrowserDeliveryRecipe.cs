@@ -3,7 +3,8 @@ namespace CSweet.Agents.SoftwareDeveloper;
 /// <summary>Small dependency-free serving recipe supplied as implementation guidance.</summary>
 internal static class BrowserDeliveryRecipe
 {
-    internal const string GuidanceReference = "A reusable browser serving/packaging recipe is available in .csweet/browser-delivery-recipe.md. " +
+    internal const string GuidanceReference = "For real keyboard and pointer tests, .csweet/browser-record.mjs exports measureBrowserInputs(pageUrl, cases, snapshot, prepare). Supply cases {name,inputs} with move/click {x,y} and key {key,code}; snapshot(send) reads application state and optional prepare(send) installs observation hooks. Each case returns {name,before,after} from a fresh page. Assert every case and store the results together. withBrowserPage is available for custom actions. Copy the helper beside a deliverable test if needed on clean checkout. " +
+        "A reusable browser serving/packaging recipe is available in .csweet/browser-delivery-recipe.md. " +
         "Read it only if this ticket requires serving or packaging. For a required export of JSON emitted by a live page, .csweet/browser-record.mjs supplies readBrowserRecord(pageUrl, elementId) with a single Chromium launch and a wall-clock deadline. Copy it beside a deliverable exporter if it must run on a clean checkout. Do not wait for an animating page to finish or dump its entire DOM. Its serving examples do not add Dockerfiles, HTTP servers, deployment, or extra validation to the accepted ticket scope.";
 
     internal static async Task PrepareGuidanceAsync(string workspacePath, CancellationToken token)

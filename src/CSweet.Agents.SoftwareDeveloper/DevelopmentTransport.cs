@@ -5,6 +5,8 @@ namespace CSweet.Agents.SoftwareDeveloper;
 
 internal static class DevelopmentTransport
 {
+    private const string BusyInference = "The MCP service rejected the request: The inference queue is full or this work already has an active request.";
+
     internal static bool IsTransient(Exception error)
     {
         // Never reinterpret a grant rejection, failed checkpoint or invalid local data as transport loss.
@@ -15,6 +17,9 @@ internal static class DevelopmentTransport
         for (Exception? current = error; current is not null; current = current.InnerException)
         {
             if (current is PlatformCapabilityException platform) return platform.Retryable == true;
+            if ((current is InvalidOperationException || current is HttpRequestException
+                { StatusCode: null or HttpStatusCode.BadRequest or HttpStatusCode.Conflict or HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable }) &&
+                current.Message.Equals(BusyInference, StringComparison.Ordinal)) return true;
             if (current is HttpRequestException http)
                 return http.StatusCode == HttpStatusCode.InternalServerError &&
                     http.Message.Equals("The MCP service rejected the request: Internal Server Error", StringComparison.OrdinalIgnoreCase) ||

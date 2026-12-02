@@ -7,6 +7,32 @@ namespace CSweet.Agents.SoftwareDeveloper.Tests;
 public sealed class WorkspaceProgressTests
 {
     [Theory]
+    [InlineData("grep -n launch scene.ts")]
+    [InlineData("sed -n '1,2p' scene.ts")]
+    public async Task Repeated_single_file_lookups_reuse_only_unchanged_successful_results(string command)
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var path = Path.Combine(root.FullName, "scene.ts");
+            await File.WriteAllTextAsync(path, "const launch = false;\n// adjacent input handler");
+            var executor = new BatchExecutor((_, _) => 0);
+            await using var shell = new BoundedWorkspaceShell(executor, TimeSpan.FromSeconds(5));
+            var progress = new WorkspaceProgress(Guid.NewGuid(), (_, _) => Task.CompletedTask, NullLogger.Instance, workspacePath: root.FullName);
+            var first = await progress.RunShellAsync(shell, command, default);
+            if (command.StartsWith("grep", StringComparison.Ordinal)) Assert.Contains("2: // adjacent input handler", first);
+            Assert.Contains("Reused", await progress.RunShellAsync(shell, command, default));
+            Assert.Equal(1, executor.Calls);
+            await File.WriteAllTextAsync(path, "const launch = true;");
+            await progress.RunShellAsync(shell, command, default);
+            Assert.Equal(2, executor.Calls);
+            await progress.RunShellAsync(shell, command + " > saved.txt", default);
+            await progress.RunShellAsync(shell, command + " > saved.txt", default);
+            Assert.Equal(4, executor.Calls);
+        }
+        finally { root.Delete(true); }
+    }
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Command_batch_retains_individual_receipts_and_checkpoints_before_each_next_command(bool fail)

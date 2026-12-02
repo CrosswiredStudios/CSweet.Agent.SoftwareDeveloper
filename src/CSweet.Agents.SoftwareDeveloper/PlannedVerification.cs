@@ -7,6 +7,21 @@ namespace CSweet.Agents.SoftwareDeveloper;
 /// <summary>Execute existing, plan-named checks instead of spending more model turns inspecting them.</summary>
 internal static partial class PlannedVerification
 {
+    // Only an affirmative command list in the ticket's Verification section is executable.
+    // Commands mentioned as examples, alternatives or diagnostics remain prose.
+    internal static string[] RequiredPackageChecks(IEnumerable<string> requirements) =>
+        requirements.SelectMany(text => text.Split('\n'))
+            .Select(line => line.Trim())
+            .Where(line => line.StartsWith("Verification:", StringComparison.OrdinalIgnoreCase))
+            .SelectMany(line => RequiredCheckSentence().Matches(line["Verification:".Length..]))
+            .SelectMany(match => match.Groups["command"].Captures.Select(capture => capture.Value))
+            .Distinct(StringComparer.Ordinal).ToArray();
+
+    private const string QuotedPackageCheck = "`(?<command>(?:npm|pnpm|yarn|bun) run (?:verify|check|test|lint|typecheck|build)(?::[A-Za-z0-9_-]+)*)`";
+
+    [GeneratedRegex(@"(?:^|[.;]\s+)\s*" + QuotedPackageCheck + @"(?:\s+and\s+" + QuotedPackageCheck + @")*\s+(?:must\s+exit|exits?)\s+0(?=\s|[.;,]|$)", RegexOptions.CultureInvariant)]
+    private static partial Regex RequiredCheckSentence();
+
     internal static async Task<string?> RunAsync(ExecutionPlan plan, string root, WorkspaceProgress progress,
         BoundedWorkspaceShell shell, Func<CancellationToken, Task> checkpoint, CancellationToken token, bool focused = false)
     {
