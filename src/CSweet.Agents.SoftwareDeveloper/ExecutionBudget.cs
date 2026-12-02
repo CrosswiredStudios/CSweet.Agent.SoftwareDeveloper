@@ -19,6 +19,7 @@ internal sealed record ExecutionBudget
     public Dictionary<string, int> FailureCounts { get; init; } = new(StringComparer.Ordinal);
     public int LatestFailureCount { get; init; }
     public string? LastVerified { get; init; }
+    public bool LastFailureResolved { get; init; }
     public string? LastFailure { get; init; }
 }
 
@@ -33,6 +34,13 @@ internal sealed partial class DevelopmentWorkflow
         if (Budget.Attempt == attempt) return;
         // A new authorized attempt may repair a stopped assignment. Keep its evidence and lifetime spend.
         Budget = Budget with { Attempt = attempt, Turns = 0, LastImprovementTurn = 0, Extended = false };
+    }
+
+    internal void ReconcileVerifiedChecks(CSweet.Agent.SDK.WorkspaceResumeSummary summary)
+    {
+        if (Budget.LastFailure is { } failure && summary.Validations.Any(check =>
+            check.Succeeded && check.ExitCode == 0 && failure.StartsWith(check.Command + ": ", StringComparison.Ordinal)))
+            Budget = Budget with { LastFailureResolved = true };
     }
 
     internal async Task BeginTurnAsync(CancellationToken token, bool reportCorrection = false)
@@ -64,6 +72,12 @@ internal sealed partial class DevelopmentWorkflow
         var lines = (result.Stderr + "\n" + result.Stdout).Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         var detail = lines.FirstOrDefault(line => line.Contains("error", StringComparison.OrdinalIgnoreCase) ||
             line.Contains("failed", StringComparison.OrdinalIgnoreCase)) ?? lines.LastOrDefault();
+        // Named failures are written to stdout by assertion reporters. The aggregate is often on stderr.
+        var labels = lines.Where(line => line.StartsWith("FAIL ", StringComparison.Ordinal))
+            .Select(line => line[5..].Trim().Split(" -> ", 2, StringSplitOptions.None)[0])
+            .Where(label => label.Length > 0 && !label.Any(char.IsControl))
+            .Select(label => label[..Math.Min(180, label.Length)]).Distinct(StringComparer.Ordinal).Take(4).ToArray();
+        if (labels.Length > 0) return $"exit {result.ExitCode}, failed assertions: {string.Join(" | ", labels)}";
         return detail is null ? $"exit {result.ExitCode}" : $"exit {result.ExitCode}, {detail[..Math.Min(240, detail.Length)]}";
     }
 
@@ -80,6 +94,8 @@ internal sealed partial class DevelopmentWorkflow
             Observations = fresh ? [.. Budget.Observations, identity] : Budget.Observations,
             LastImprovementTurn = fresh ? Budget.Turns : Budget.LastImprovementTurn,
             LastVerified = passed ? name : Budget.LastVerified,
+            LastFailureResolved = passed && (Budget.LastFailureResolved ||
+                Budget.LastFailure?.StartsWith(name + ": ", StringComparison.Ordinal) == true),
             LastFailure = passed ? Budget.LastFailure : $"{name}: {detail}"
         };
     }
@@ -89,7 +105,7 @@ internal sealed class DevelopmentBudgetException(ExecutionBudget budget, Executi
     $"Development turn budget reached ({budget.Turns} turns this attempt, {SoftwareDeveloperHarness.MaximumIterationsPerRequest} tool iterations allowed per request, peak observed tool iteration {budget.PeakToolIteration}). " +
     (budget.Extended ? "The progress-based extension was used. " : "No new focused verification in the final two turns. ") +
     $"Cumulative use: {budget.TotalTurns} turns, {budget.ToolCalls} tools, {budget.ReportedInputTokens} reported input and {budget.ReportedOutputTokens} output tokens (provider usage available for {budget.MeteredTurns} turns). " +
-    $"Last verified: {budget.LastVerified ?? "none"}. Latest observed failure: {budget.LastFailure ?? "none"} (failed {budget.LatestFailureCount} times). " +
+    $"Last verified: {budget.LastVerified ?? "none"}. Latest observed failure: {budget.LastFailure ?? "none"} (failed {budget.LatestFailureCount} times{(budget.LastFailureResolved ? ", subsequently passed" : "")}). " +
     $"Remaining planned step: {plan?.Steps[plan.CurrentStep].Requirement ?? "record and verify the accepted deliverable"}. " +
     "Producer: review the retained checkpoint and replan the remaining work.")
 {
