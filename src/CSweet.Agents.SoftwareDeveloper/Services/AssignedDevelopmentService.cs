@@ -327,7 +327,12 @@ internal sealed partial class AssignedDevelopmentService(
             if (discussion.Pending is { } waiting) throw new TicketResponseRequiredException(waiting);
             ArgumentNullException.ThrowIfNull(repaired);
             return repaired;
-        }, cancellationToken, submission.VerifyAsync);
+        }, cancellationToken, async (candidate, token) =>
+        {
+            var checkedCandidate = await submission.VerifyAsync(candidate, token);
+            if (reviewFeedback.Count == 0 || checkedCandidate.Validations.Any(x => !x.Succeeded)) return checkedCandidate;
+            return await ReviewRegression.VerifyAsync(checkedCandidate, reviewFeedback, workspacePath, progress.Validations, shell, token);
+        });
         var finalCheckpoint = await context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, cancellationToken);
         if (outcome.Validations.Count == 0 ||
             outcome.Validations.Any(x => !x.Succeeded || x.ExitCode != 0))
@@ -522,6 +527,13 @@ When reviewFeedback is present, also add "findingResolutions" with one entry per
 A finding named only in the ticket text (for example a delivery finding ID in a corrective ticket) may be
 answered the same way, using its ID exactly as written:
 {"findingId":"R1.2","resolution":"fixed|already-resolved|disputed|needs-decision","evidence":"..."}
+- For each reviewed finding supply regressionCommand, the executable focused assertion in validations.
+  Exercise the reported input, target and consequence. Run that command before the behavioral fix and
+  again on corrected code. For fixed findings include failureDiagnostic, the distinctive assertion
+  message observed on the broken behavior. If the original failure was not observed in this session,
+  supply negativeControlCommand: the same test command with arguments selecting a known-broken
+  fixture or disabled behavior. That control must fail the named assertion on the submitted tree;
+  keep its modifications isolated. A generic green build, missing dependency or progress log is insufficient.
 - fixed: you changed code in this run to correct it.
 - already-resolved: the current workspace already satisfies it; cite the file, line or command output.
 - disputed: the finding is incorrect; cite the requirement and evidence that shows why.

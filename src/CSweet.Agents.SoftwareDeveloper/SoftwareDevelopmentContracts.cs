@@ -38,7 +38,12 @@ public sealed record SoftwareDevelopmentOutcome(
 public sealed record FindingResolution(
     string FindingId,
     string Resolution,
-    string Evidence);
+    string Evidence)
+{
+    public string? RegressionCommand { get; init; }
+    public string? FailureDiagnostic { get; init; }
+    public string? NegativeControlCommand { get; init; }
+}
 
 public sealed record SoftwareDevelopmentValidation(
     string Command,

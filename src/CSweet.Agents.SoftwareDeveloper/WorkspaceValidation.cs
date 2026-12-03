@@ -9,6 +9,11 @@ internal sealed class WorkspaceValidation
 {
     private readonly Dictionary<string, (string Source, SoftwareDevelopmentValidation Result)> _receipts = new(StringComparer.Ordinal);
     internal long InputRevision { get; private set; }
+    private readonly Queue<(string Command, string Source, string Diagnostic)> _failures = new();
+
+    internal bool ObservedFailure(string command, string currentSource, string diagnostic) =>
+        _failures.Any(f => f.Command == command && f.Source != currentSource &&
+            f.Diagnostic.Contains(diagnostic, StringComparison.Ordinal));
 
     internal CSweet.Agent.SDK.WorkspaceResumeSummary Summary(string root)
     {
@@ -109,6 +114,11 @@ internal sealed class WorkspaceValidation
             var diagnostic = result.ExitCode == 0 ? null : new string((result.Stderr + "\n" + result.Stdout)
                 .Where(x => !char.IsControl(x) || x is '\n' or '\r' or '\t').TakeLast(6000).ToArray());
             _receipts[command] = (source, new(command, !result.TimedOut && result.ExitCode == 0, result.ExitCode, diagnostic));
+            if (!result.TimedOut && result.ExitCode is > 0 and < 126 && diagnostic is not null)
+            {
+                if (_failures.Count == 64) _failures.Dequeue();
+                _failures.Enqueue((command, source, diagnostic));
+            }
         }
     }
 
