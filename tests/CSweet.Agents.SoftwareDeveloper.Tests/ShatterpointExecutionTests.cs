@@ -45,6 +45,12 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         RunAssignedAsync(true, "line-zero");
 
     [Theory, Trait("Category", "AgentHarness")]
+    [InlineData("review-red-green")]
+    [InlineData("review-control")]
+    [InlineData("review-wrong-control")]
+    public Task Prism_Breaker_resubmission_requires_the_reported_failure(string mode) => RunAssignedAsync(true, mode);
+
+    [Theory, Trait("Category", "AgentHarness")]
     [InlineData("queue-cleared")]
     [InlineData("queue-still-busy")]
     public Task Prism_Breaker_queue_contention_resumes_or_returns_retryable_work(string mode) =>
@@ -136,6 +142,14 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             [module] = python ? "# initial module" : "// initial module"
         };
         if (unchanged) fixture[module] = "def create_player(): return 1\n";
+        if (mode?.StartsWith("review-", StringComparison.Ordinal) == true)
+        {
+            command = "python probe.py";
+            fixture[module] = "def launches(target): return True\n";
+            fixture["probe.py"] = "import sys\nfrom player import launches\n" +
+                "observed = True if '--global-listener' in sys.argv else launches('body')\n" +
+                "if observed: raise SystemExit('body Enter emitted ball-launched')\n";
+        }
         if (mode == "large-read") fixture["scenario-loader.ts"] = string.Concat(Enumerable.Repeat("// scene\n", 18000)) + "const launchGate = false;";
         if (mode == "line-zero") fixture[module] += string.Concat(Enumerable.Repeat("\n# retained source", 3955));
         var submission = mode is "submit-restored" or "submit-broken" or "submit-omitted";
@@ -234,12 +248,13 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             AssignmentRevision = 1, Evidence = [], PriorOutcomes = [], Item = JsonSerializer.SerializeToElement(new {}),
             Input = JsonSerializer.SerializeToElement(new { allowedOutcomeCodes = new[] { "code-published", "blocked" } })
         };
-        if (mode == "correct-finding-report")
+        if (mode == "correct-finding-report" || mode?.StartsWith("review-", StringComparison.Ordinal) == true)
         {
             var reviewed = new string('b', 40);
             assignment = assignment with { PriorOutcomes = [new(Guid.NewGuid(), Guid.NewGuid(),
                 WorkExecutionDispositions.Completed, "rejected", "The scene cannot construct the player.",
-                JsonSerializer.SerializeToElement(new { candidateCommitSha = reviewed, findings = new[] { "Correct the player return value." } }),
+                JsonSerializer.SerializeToElement(new { candidateCommitSha = reviewed, findings = new[] {
+                    mode == "correct-finding-report" ? "Correct the player return value." : "An Enter delivered to the document body launches the ball." } }),
                 [new("commit", "Reviewed source", reviewed)], [])] };
         }
         var states = new Dictionary<string, AgentOperatingStateResponse>();
@@ -399,6 +414,20 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             }
             Assert.True(result.Succeeded, result.Error);
             var outcome = result.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
+            if (mode?.StartsWith("review-", StringComparison.Ordinal) == true)
+            {
+                if (mode == "review-wrong-control")
+                {
+                    Assert.Empty(publications);
+                    Assert.Equal("blocked", outcome.OutcomeCode);
+                }
+                else
+                {
+                    Assert.Equal("code-published", outcome.OutcomeCode);
+                    Assert.Contains("body Enter emitted ball-launched", Assert.Single(Assert.Single(publications).Validations!).DiagnosticExcerpt);
+                }
+                return;
+            }
             if (mode is "report-corrected" or "report-rejected")
             {
                 Assert.True(model.ReportCorrections == 1, $"After {model.Calls} model calls: {outcome.Summary}");
@@ -545,6 +574,20 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     new { requirement = "Inspect modules", verification = "Inspect project metadata" },
                     new { requirement = "Connect scene to player", verification = command },
                     new { requirement = "Deliver checked module", verification = "Verify saved receipt" } } });
+            else if (mode?.StartsWith("review-", StringComparison.Ordinal) == true)
+            {
+                if (calls == 2 && mode == "review-red-green")
+                    action = Call("execute_workspace_command", new { command });
+                else if (calls == (mode == "review-red-green" ? 3 : 2))
+                    action = Write(module, "def launches(target): return target == 'canvas'\n");
+                else if ((calls - (mode == "review-red-green" ? 4 : 3)) % 2 == 1)
+                { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
+                else action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
+                    summary = "Restricted Enter to the canvas.", changedFiles = new[] { module }, validations = new[] { new { command } },
+                    findingResolutions = new[] { new { findingId = "R1.1", resolution = "fixed", evidence = "Checked body and canvas input.",
+                        regressionCommand = command, failureDiagnostic = "body Enter emitted ball-launched",
+                        negativeControlCommand = mode == "review-red-green" ? null : command + (mode == "review-control" ? " --global-listener" : " --irrelevant") } } }));
+            }
             else if (mode == "correct-finding-report")
             {
                 if (calls is 3 or 5)
@@ -561,7 +604,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new { summary = "Verified the player return value.",
                     changedFiles = Array.Empty<string>(), validations = new[] { new { command } },
                     findingResolutions = new[] { new { findingId = "R1.1", resolution = calls == 2 ? "fixed" : "already-resolved",
-                        evidence = "The retained player returns 1 and the scene unit check covers it." } } }));
+                        regressionCommand = command, evidence = "The retained player returns 1 and the scene unit check covers it." } } }));
             }
             else if (mode is "report-corrected" or "report-rejected")
             {

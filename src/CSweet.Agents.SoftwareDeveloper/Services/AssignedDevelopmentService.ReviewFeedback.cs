@@ -31,15 +31,16 @@ internal sealed partial class AssignedDevelopmentService
                 string.IsNullOrWhiteSpace(outcome.Summary) || findings is not { Count: > 0 and <= 64 } ||
                 findings.Any(x => string.IsNullOrWhiteSpace(x) || x.Length > 16000))
                 throw new OperationalDevelopmentException("Prior review findings require matching exact-commit evidence and a bounded rationale.");
-            result.Add(new(outcome.StageExecutionId, outcome.AttemptId, outcome.OutcomeCode, commit, outcome.Summary, findings));
+            result.Add(new(outcome.StageExecutionId, outcome.AttemptId, outcome.OutcomeCode, commit, outcome.Summary, findings,
+                payload?.ReviewPerformed != false));
         }
         if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(result)) > 131072)
             throw new OperationalDevelopmentException("Prior review findings exceed the assignment context limit.");
         return result;
     }
 
-    private sealed record ReviewFeedbackPayload(string? CandidateDigest, string? CandidateCommitSha, string? SourceCommitSha, IReadOnlyList<string>? Findings);
+    private sealed record ReviewFeedbackPayload(string? CandidateDigest, string? CandidateCommitSha, string? SourceCommitSha, IReadOnlyList<string>? Findings, bool? ReviewPerformed);
 }
 
 internal sealed record ReviewFeedback(Guid StageExecutionId, Guid AttemptId, string OutcomeCode,
-    string SourceCommitSha, string Summary, IReadOnlyList<string> Findings);
+    string SourceCommitSha, string Summary, IReadOnlyList<string> Findings, bool ReviewPerformed = true);
