@@ -293,6 +293,7 @@ Development is blocked: {headline}
 
     internal static string FailedValidationSummary(SoftwareDevelopmentOutcome outcome)
     {
+        if (outcome.InvalidReviewPairs.Count != 0) return ReviewRegression.PairSummary(outcome.InvalidReviewPairs);
         var failed = outcome.Validations.Where(x => !x.Succeeded || x.ExitCode != 0).ToList();
         return ValidationExplanation(failed) +
             $"{Environment.NewLine}{Environment.NewLine}{ValidationNextStep(failed)}" +

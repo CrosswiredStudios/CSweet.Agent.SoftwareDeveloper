@@ -48,6 +48,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     [InlineData("review-red-green")]
     [InlineData("review-control")]
     [InlineData("review-wrong-control")]
+    [InlineData("review-replaced-argument")]
     public Task Prism_Breaker_resubmission_requires_the_reported_failure(string mode) => RunAssignedAsync(true, mode);
 
     [Theory, Trait("Category", "AgentHarness")]
@@ -79,6 +80,11 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     public Task Neon_Cascade_six_string_report_rejected_twice_withholds_publication() =>
         RunAssignedAsync(true, "report-rejected");
 
+    private static readonly JsonElement SubmittedProof = JsonSerializer.Deserialize<JsonElement>(File.ReadAllText(
+        Path.Combine(AppContext.BaseDirectory, "Fixtures", "prism-breakout-review-proof.json")));
+    private static string ProofCommand => SubmittedProof.GetProperty("regressionCommand").GetString()!;
+    private const string FixtureArgument = "--negative-control negative-control-exit-codes-collapse-not-live-to-tripped";
+    private static string ReplacedControl => SubmittedProof.GetProperty("negativeControlCommand").GetString()!;
     private static string IncidentReport => File.ReadAllText(Path.Combine(
         AppContext.BaseDirectory, "Fixtures", "neon-cascade-six-string-outcome.json"));
 
@@ -129,7 +135,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         finally { Environment.SetEnvironmentVariable("CHROMIUM_PATH", previous); }
     }
 
-    private async Task RunAssignedAsync(bool python, string? mode = null)
+    internal async Task RunAssignedAsync(bool python, string? mode = null, WorkExecutionAssignment? delivery = null,
+        Action<AgentWorkResult>? report = null, byte[]? restore = null, Action<byte[]>? save = null)
     {
         var command = python ? "python -m unittest" : "pnpm run typecheck";
         var unchanged = mode is "orphan-publication" or "different-publication" or "correct-finding-report" or "new-assignment-branch";
@@ -149,6 +156,15 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             fixture["probe.py"] = "import sys\nfrom player import launches\n" +
                 "observed = True if '--global-listener' in sys.argv else launches('body')\n" +
                 "if observed: raise SystemExit('body Enter emitted ball-launched')\n";
+        }
+        if (mode is "review-replaced-argument" or "review-repaired-pair")
+        {
+            command = ProofCommand;
+            fixture["scripts/verify-entry-loop.mjs"] = """
+                const broken = process.argv.includes('negative-control-exit-codes-collapse-not-live-to-tripped');
+                if (broken) { console.error('ASSERTION_NOT_LIVE must be 3, found 1'); process.exit(1); }
+                if (!process.argv.includes('--negative-control-exit-code-self-test')) process.exit(2);
+                """;
         }
         if (mode == "large-read") fixture["scenario-loader.ts"] = string.Concat(Enumerable.Repeat("// scene\n", 18000)) + "const launchGate = false;";
         if (mode == "line-zero") fixture[module] += string.Concat(Enumerable.Repeat("\n# retained source", 3955));
@@ -233,7 +249,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             }
         var workspace = Guid.NewGuid();
         var root = PlatformGitWorkspaceClient.LocalWorkspacePath(workspace);
-        var item = Empty<WorkItem>() with { Id = Guid.NewGuid(), Title = "Connect scene and player modules",
+        var item = Empty<WorkItem>() with { Id = delivery?.TaskItemId ?? Guid.NewGuid(), Title = "Connect scene and player modules",
             Development = new(Guid.NewGuid(), "linux", ["Use the project check"], ["Scene can construct the player"]) };
         if (browserTest || mode == "report-corrected") item = item with { Planning = new WorkItemPlanningSpecification([], ["One key event is observed"])
             { Verifications = [new("browser-smoke"), new("browser-interaction") { CriterionIndexes = [0] }] } };
@@ -244,8 +260,9 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         var assignment = Empty<WorkExecutionAssignment>() with
         {
             Scope = "Task", SprintId = Guid.NewGuid(), SprintExecutionId = Guid.NewGuid(), PolicyRevisionId = Guid.NewGuid(),
-            StageExecutionId = Guid.NewGuid(), AttemptId = Guid.NewGuid(), BoardId = Guid.NewGuid(), ItemId = item.Id,
-            AssignmentRevision = 1, Evidence = [], PriorOutcomes = [], Item = JsonSerializer.SerializeToElement(new {}),
+            StageExecutionId = delivery?.StageExecutionId ?? Guid.NewGuid(), AttemptId = delivery?.AttemptId ?? Guid.NewGuid(),
+            BoardId = delivery?.BoardId ?? Guid.NewGuid(), ItemId = item.Id,
+            AssignmentRevision = delivery?.AssignmentRevision ?? 1, Evidence = delivery?.Evidence ?? [], PriorOutcomes = [], Item = JsonSerializer.SerializeToElement(new {}),
             Input = JsonSerializer.SerializeToElement(new { allowedOutcomeCodes = new[] { "code-published", "blocked" } })
         };
         if (mode == "correct-finding-report" || mode?.StartsWith("review-", StringComparison.Ordinal) == true)
@@ -280,7 +297,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 { BranchName = mode == "new-assignment-branch" ? "work/fixture" : null }))
             .RegisterCapability<GitWorkspaceSyncRequest, GitWorkspaceSyncResult>(PlatformGitWorkspaceClient.SyncCapability, (r, _) =>
             {
-                if (r.Direction == "pull") return Task.FromResult(new GitWorkspaceSyncResult(source.ToArray()));
+                if (r.Direction == "pull") return Task.FromResult(new GitWorkspaceSyncResult(restore ?? source.ToArray()));
+                save?.Invoke(r.Archive!);
                 var digest = Convert.ToHexStringLower(SHA256.HashData(r.Archive!));
                 if (mode == "empty-stop")
                 {
@@ -288,7 +306,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     savedFinalBatch = archive.GetEntry("observation.md") is not null;
                 }
                 saves.Add((digest, JsonSerializer.Serialize(r.ResumeSummary)));
-                return Task.FromResult(new GitWorkspaceSyncResult { Checkpoint = new(workspace, 1, digest) });
+                return Task.FromResult(new GitWorkspaceSyncResult { Checkpoint = new(workspace, assignment.AssignmentRevision, digest) });
             })
             .RegisterCapability<InspectGitWorkspaceRequest, GitWorkspaceInspection>(GitWorkspaceCapabilities.Inspect,
                 (r, _) => Task.FromResult(unchanged ? new GitWorkspaceInspection(workspace, "Clean", false, [], []) {
@@ -334,6 +352,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             AgentWorkResult result;
             try { result = await host.ExecuteCapabilityAsync(WorkManagementCapabilityNames.ExecutionRun, assignment); }
             finally { output.WriteLine(model.LastCheck); }
+            report?.Invoke(result);
             if (mode == "queue-still-busy")
             {
                 Assert.False(result.Succeeded);
@@ -416,7 +435,18 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             var outcome = result.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
             if (mode?.StartsWith("review-", StringComparison.Ordinal) == true)
             {
-                if (mode == "review-wrong-control")
+                if (mode == "review-replaced-argument")
+                {
+                    Assert.Empty(publications);
+                    Assert.Equal("blocked", outcome.OutcomeCode);
+                    Assert.Equal("development.review_proof.command_pair", Assert.Single(outcome.Diagnostics));
+                    var pair = Assert.Single(outcome.Output.GetProperty("pairs").EnumerateArray());
+                    Assert.Equal("R1.1", pair.GetProperty("findingId").GetString());
+                    Assert.Equal(command, pair.GetProperty("regressionCommand").GetString());
+                    Assert.Equal(ReplacedControl, pair.GetProperty("negativeControlCommand").GetString());
+                    Assert.Equal(saves.Last().Digest, outcome.Output.GetProperty("checkpoint").GetString());
+                }
+                else if (mode == "review-wrong-control")
                 {
                     Assert.Empty(publications);
                     Assert.Equal("blocked", outcome.OutcomeCode);
@@ -424,7 +454,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 else
                 {
                     Assert.Equal("code-published", outcome.OutcomeCode);
-                    Assert.Contains("body Enter emitted ball-launched", Assert.Single(Assert.Single(publications).Validations!).DiagnosticExcerpt);
+                    Assert.Contains(command == ProofCommand ? "ASSERTION_NOT_LIVE must be 3, found 1" : "body Enter emitted ball-launched", Assert.Single(Assert.Single(publications).Validations!).DiagnosticExcerpt);
                 }
                 return;
             }
@@ -585,8 +615,14 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 else action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
                     summary = "Restricted Enter to the canvas.", changedFiles = new[] { module }, validations = new[] { new { command } },
                     findingResolutions = new[] { new { findingId = "R1.1", resolution = "fixed", evidence = "Checked body and canvas input.",
-                        regressionCommand = command, failureDiagnostic = "body Enter emitted ball-launched",
-                        negativeControlCommand = mode == "review-red-green" ? null : command + (mode == "review-control" ? " --global-listener" : " --irrelevant") } } }));
+                        regressionCommand = command, failureDiagnostic = command == ProofCommand ? "ASSERTION_NOT_LIVE must be 3, found 1" : "body Enter emitted ball-launched",
+                        negativeControlCommand = mode switch {
+                            "review-red-green" => null,
+                            "review-replaced-argument" => ReplacedControl,
+                            "review-repaired-pair" => command + " " + FixtureArgument,
+                            "review-control" => command + " --global-listener",
+                            _ => command + " --irrelevant"
+                        } } } }));
             }
             else if (mode == "correct-finding-report")
             {
@@ -831,5 +867,20 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         }
         public object? GetService(Type serviceType, object? serviceKey = null) => null;
         public void Dispose() { }
+    }
+}
+
+
+public sealed class ReviewProofIncident
+{
+    private byte[]? checkpoint;
+
+    public async Task<AgentWorkResult> ExecuteAsync(WorkExecutionAssignment delivery, ITestOutputHelper output)
+    {
+        AgentWorkResult? result = null;
+        var mode = checkpoint is null ? "review-replaced-argument" : "review-repaired-pair";
+        await new ShatterpointExecutionTests(output).RunAssignedAsync(true, mode, delivery, r => result = r,
+            checkpoint, archive => checkpoint = archive);
+        return Assert.IsType<AgentWorkResult>(result);
     }
 }

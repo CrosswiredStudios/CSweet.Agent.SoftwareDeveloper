@@ -3,7 +3,7 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="CSweet.Agent.Testing" Version="5.52.0" />
+    <PackageReference Include="CSweet.Agent.Testing" Version="5.52.1" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.0.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" PrivateAssets="all" />
@@ -13,6 +13,7 @@
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />
+    <None Update="Fixtures/prism-breakout-review-proof.json" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Fixtures/neon-cascade-six-string-outcome.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

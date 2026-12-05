@@ -1,11 +1,26 @@
 namespace CSweet.Agents.SoftwareDeveloper;
 
+internal sealed record ReviewCommandPair(string FindingId, string RegressionCommand, string? NegativeControlCommand);
+internal sealed class ReviewProofException(string checkpoint, string source, List<ReviewCommandPair> pairs)
+    : Exception(ReviewRegression.PairSummary(pairs))
+{
+    internal string Checkpoint { get; } = checkpoint;
+    internal string SourceFingerprint { get; } = source;
+    internal List<ReviewCommandPair> Pairs { get; } = pairs;
+}
+
 internal static class ReviewRegression
 {
+    internal const string PairDiagnostic = "development.review_proof.command_pair";
+    internal const string PairRule = "Keep the entire passing regressionCommand and append a fixture argument. The control must fail with the named assertion.";
+    internal static string PairSummary(List<ReviewCommandPair> pairs) => PairRule + "\n" +
+        string.Join("\n", pairs.Select(p => $"{p.FindingId}: passing [{p.RegressionCommand}], control [{p.NegativeControlCommand ?? "(missing)"}]"));
+
     internal static async Task<SoftwareDevelopmentOutcome> VerifyAsync(SoftwareDevelopmentOutcome candidate,
         IReadOnlyList<ReviewFeedback> reviews, string root, WorkspaceValidation history, BoundedWorkspaceShell shell,
         CancellationToken token)
     {
+        var invalidPairs = new List<ReviewCommandPair>();
         var resolutions = candidate.FindingResolutions ?? [];
         var checks = candidate.Validations.ToList();
         var source = WorkspaceValidation.SourceFingerprint(root);
@@ -17,43 +32,70 @@ internal static class ReviewRegression
             {
                 var id = $"R{i + 1}.{j + 1}";
                 var matches = resolutions.Where(r => r.FindingId == id).ToArray();
-                if (matches.Length != 1) return Fail(id, "Address this finding exactly once and name its focused regression command.");
+                if (matches.Length != 1)
+                {
+                    AddFailure(id, "Address this finding exactly once and name its focused regression command.");
+                    continue;
+                }
                 var answer = matches[0];
                 if (answer.Resolution == FindingResolutionKinds.NeedsDecision)
                     throw new DecisionRequiredException(DecisionRequired.Bound(id + " requires a decision. " + answer.Evidence));
                 var command = answer.RegressionCommand?.Trim();
                 var index = checks.FindIndex(c => c.Command == command && c.Succeeded && c.ExitCode == 0);
                 if (index < 0 || command is null || !WorkspaceValidation.IsStandalone(command))
-                    return Fail(id, "Run and include regressionCommand in validations for the exact behavior under review.");
+                {
+                    AddFailure(id, "Run and include regressionCommand in validations for the exact behavior under review.");
+                    continue;
+                }
                 if (answer.Resolution != FindingResolutionKinds.Fixed) continue;
                 var message = answer.FailureDiagnostic?.Trim();
                 if (message is not { Length: >= 4 and <= 512 })
-                    return Fail(id, "Supply failureDiagnostic from the failing behavioral assertion.");
+                {
+                    AddFailure(id, "Supply failureDiagnostic from the failing behavioral assertion.");
+                    continue;
+                }
                 if (!history.ObservedFailure(command, source, message))
                 {
                     var control = answer.NegativeControlCommand?.Trim();
-                    if (control is null || !control.StartsWith(command + " ", StringComparison.Ordinal) || !WorkspaceValidation.IsStandalone(control))
-                        return Fail(id, "The focused assertion has no observed failure. Run it against the reported defect or provide the same test command with negative-control arguments.");
+                    if (control is not null && !WorkspaceValidation.IsStandalone(control))
+                    {
+                        AddFailure(id, "The negative control must be a standalone validation command.");
+                        continue;
+                    }
+                    if (control is null || !control.StartsWith(command + " ", StringComparison.Ordinal))
+                    {
+                        invalidPairs.Add(new(id, command, control));
+                        continue;
+                    }
                     if (!controls.TryGetValue(control, out var result))
                     {
                         var run = await shell.RunAsync(control, token);
                         if (run.TimedOut || WorkspaceValidation.SourceFingerprint(root) != source)
-                            return Fail(id, "The negative control timed out or modified the submitted files. Use an isolated fixture.");
+                        {
+                            AddFailure(id, "The negative control timed out or modified the submitted files. Use an isolated fixture.");
+                            return candidate with { Validations = checks };
+                        }
                         result = (run.ExitCode, run.Stderr + "\n" + run.Stdout);
                         controls.Add(control, result);
                     }
                     if (result.Code is <= 0 or >= 126 || !result.Output.Contains(message, StringComparison.Ordinal))
-                        return Fail(id, "The negative control must fail with the named behavioral assertion. A green control or an unrelated exit is insufficient.");
+                    {
+                        AddFailure(id, "The negative control must fail with the named behavioral assertion. A green control or an unrelated exit is insufficient.");
+                        continue;
+                    }
                 }
                 var check = checks[index];
                 checks[index] = check with { DiagnosticExcerpt = (check.DiagnosticExcerpt + $"\n{id}: observed failing assertion '{message}' and passing {command}.").Trim() };
             }
         }
+        if (invalidPairs.Count > 0)
+        {
+            var formatOnly = checks.All(c => c.Succeeded && c.ExitCode == 0);
+            checks.Add(new("review proof format", false, -1, PairSummary(invalidPairs)));
+            if (formatOnly) return candidate with { InvalidReviewPairs = invalidPairs, Validations = checks };
+        }
         return candidate with { Validations = checks };
 
-        SoftwareDevelopmentOutcome Fail(string id, string reason) => candidate with
-        {
-            Validations = [.. checks, new("regression " + id, false, -1, reason)]
-        };
+        void AddFailure(string id, string reason) => checks.Add(new("regression " + id, false, -1, reason));
     }
 }

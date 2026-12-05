@@ -30,6 +30,7 @@ public sealed record SoftwareDevelopmentOutcome(
     IReadOnlyList<string>? RemainingRisks = null,
     IReadOnlyList<FindingResolution>? FindingResolutions = null)
 {
+    internal List<ReviewCommandPair> InvalidReviewPairs { get; init; } = [];
     public string? BrowserBuildDirectory { get; init; }
     public string[]? BrowserObservationRecords { get; init; }
 }

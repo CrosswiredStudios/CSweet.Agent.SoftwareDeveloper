@@ -93,6 +93,15 @@ internal sealed partial class AssignedDevelopmentService(
                 discussion.Message, JsonSerializer.SerializeToElement(discussion.Wait, new JsonSerializerOptions(JsonSerializerDefaults.Web)), [],
                 [TicketConversations.Discussion.Waiting]));
         }
+        catch (ReviewProofException error)
+        {
+            return AgentWorkResult.Success(new WorkExecutionOutcomeV1(assignment.StageExecutionId, assignment.AttemptId,
+                WorkExecutionDispositions.Blocked, "blocked", DevelopmentDiagnostics.SanitizeBlocker(error.Message),
+                JsonSerializer.SerializeToElement(new { checkpoint = error.Checkpoint, sourceFingerprint = error.SourceFingerprint, pairs = error.Pairs,
+                    rule = ReviewRegression.PairRule, assignment.AssignmentRevision }, JsonSerializerOptions.Web),
+                [new("checkpoint", "Retained developer workspace", error.Checkpoint)], [ManagerDirections(assignment).Any(d => d.StartsWith("Review proof repair from checkpoint ", StringComparison.Ordinal))
+                    ? ReviewRegression.PairDiagnostic + ".exhausted" : ReviewRegression.PairDiagnostic]));
+        }
         catch (DecisionRequiredException decision)
         {
             // Not a technical failure: nothing for the architect to debug. The manager owns the decision.
@@ -186,6 +195,14 @@ internal sealed partial class AssignedDevelopmentService(
         var workspace = await PrepareWorkspaceAsync(item.Id, assignmentRevision,
             EventKey(operationId, "prepare"), context, cancellationToken);
         var workspacePath = DevelopmentWorkspaceService.ValidateDevelopmentWorkspace(workspace.Path, requireFiles: true);
+        var proofDirection = managerDirections.LastOrDefault();
+        if (proofDirection?.StartsWith("Review proof repair from checkpoint ", StringComparison.Ordinal) == true)
+        {
+            var firstLine = proofDirection.Split('\n', 2)[0].Split(' ');
+            if (firstLine is not ["Review", "proof", "repair", "from", "checkpoint", _, "source", var fingerprint] ||
+                !string.Equals(fingerprint, WorkspaceValidation.SourceFingerprint(workspacePath), StringComparison.Ordinal))
+                throw new OperationalDevelopmentException("The restored source differs from the checkpoint identified for review-proof repair. Check the assignment workspace before continuing.");
+        }
         // On a retry, answer missed directed questions with the broker's retained verifier receipts.
         if (workspace.ResumeSummary is { } checkpointSummary && context.Identity is { } identity &&
             Guid.TryParse(context.InstallationId, out var installation))
@@ -333,10 +350,14 @@ internal sealed partial class AssignedDevelopmentService(
             if (reviewFeedback.Count == 0 || checkedCandidate.Validations.Any(x => !x.Succeeded)) return checkedCandidate;
             return await ReviewRegression.VerifyAsync(checkedCandidate, reviewFeedback, workspacePath, progress.Validations, shell, token);
         });
-        var finalCheckpoint = await context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, cancellationToken);
+        var resumeSummary = progress.Validations.Summary(workspacePath);
+        var finalCheckpoint = await context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, cancellationToken,
+            resumeSummary: resumeSummary);
         if (outcome.Validations.Count == 0 ||
             outcome.Validations.Any(x => !x.Succeeded || x.ExitCode != 0))
         {
+            if (outcome.InvalidReviewPairs.Count > 0)
+                throw new ReviewProofException(finalCheckpoint.Digest, resumeSummary.SourceFingerprint, outcome.InvalidReviewPairs);
             // A missing tool is an environment gap, not a defect to debug: route it to a decision maker.
             if (DevelopmentDiagnostics.MissingToolDecision(outcome, itemIdentifier) is { } decision)
                 throw new DecisionRequiredException(decision);
@@ -519,6 +540,14 @@ Submit the candidate for review by writing `.csweet/outcome.json` once. List the
 and any required clean restore. Submission runs the final browser checks on the resulting build. For custom static
 output or delivered scenario records, include browserBuildDirectory or browserObservationRecords. Use this report shape:
 {"summary":"...","changedFiles":["path"],"validations":[{"command":"..."}],"remainingRisks":[]}
+Every command in validations must exist in this checkout and exit zero on the submitted source.
+A negative-case test in validations exits zero when it correctly detects the rejected input. A deliberately broken
+fixture that exits nonzero belongs only in negativeControlCommand. The runtime runs that control separately.
+Use project commands you actually inspected and ran. Example commands in these instructions are illustrative.
+For a criterion that rejects an input or forbids a side effect, exercise both its accepted path and a representative
+prohibited case before the first submission. Check the actual effect, assertion diagnostic and process exit as applicable.
+A verifier that checks required file contents should exercise a present but empty file. For a multi-scenario count,
+check each required scenario with a missing or invalid count as well as a valid run.
 For a static browser ticket with no project commands, submit an empty validations array and the output directory.
 If retained files already satisfy the ticket, use "changedFiles":[], explain what was verified in summary,
 and record fresh relevant validation. Do not invent edits merely to report changed files.
@@ -533,7 +562,8 @@ answered the same way, using its ID exactly as written:
   message observed on the broken behavior. If the original failure was not observed in this session,
   supply negativeControlCommand: the same test command with arguments selecting a known-broken
   fixture or disabled behavior. That control must fail the named assertion on the submitted tree;
-  keep its modifications isolated. A generic green build, missing dependency or progress log is insufficient.
+  append the fixture flag after every argument of the passing invocation, for example
+  "node probe.mjs --self-test" and "node probe.mjs --self-test --broken-fixture". Keep its modifications isolated. A generic green build, missing dependency or progress log is insufficient.
 - fixed: you changed code in this run to correct it.
 - already-resolved: the current workspace already satisfies it; cite the file, line or command output.
 - disputed: the finding is incorrect; cite the requirement and evidence that shows why.

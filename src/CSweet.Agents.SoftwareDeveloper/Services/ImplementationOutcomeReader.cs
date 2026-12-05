@@ -2,7 +2,10 @@ using System.Text.Json;
 
 namespace CSweet.Agents.SoftwareDeveloper;
 
-internal sealed class ImplementationOutcomeException(string message) : InvalidOperationException(message);
+internal sealed class ImplementationOutcomeException(string message) : InvalidOperationException(message)
+{
+    internal string CorrectionPrompt => Message + "\nCorrect .csweet/outcome.json with the workspace tools. Preserve the implementation and the commands actually run.";
+}
 
 internal static class ImplementationOutcomeReader
 {
@@ -60,6 +63,13 @@ internal static class ImplementationOutcomeReader
                     !FindingResolutionKinds.IsKnown(x.Resolution) || string.IsNullOrWhiteSpace(x.Evidence)))
                 throw new ImplementationOutcomeException(
                     "The completion report findingResolutions entries each require a findingId, a resolution of fixed, already-resolved, disputed or needs-decision, and evidence.");
+            var green = outcome.Validations.Select(v => v.Command.Trim()).ToHashSet(StringComparer.Ordinal);
+            var misplaced = resolutions.Where(r => r.Resolution == FindingResolutionKinds.Fixed &&
+                r.NegativeControlCommand is { } control && green.Contains(control.Trim())).ToArray();
+            if (misplaced.Length > 0)
+                throw new ImplementationOutcomeException("Expected-failure controls go only in findingResolutions[].negativeControlCommand. " +
+                    "Remove these controls from validations and retain their passing regression commands: " +
+                    string.Join(", ", misplaced.Select(r => $"{r.FindingId} [{r.NegativeControlCommand}]")));
             outcome = outcome with
             {
                 FindingResolutions = resolutions.Select(x => x with

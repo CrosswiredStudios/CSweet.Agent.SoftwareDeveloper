@@ -1,10 +1,148 @@
 using System.Text.Json;
+using Microsoft.Extensions.AI;
 using CSweet.WorkManagement.Contracts;
 
 namespace CSweet.Agents.SoftwareDeveloper.Tests;
 
 public sealed class ReviewFeedbackTests
 {
+    private sealed class LiveProofTheoryAttribute : TheoryAttribute
+    {
+        public LiveProofTheoryAttribute()
+        {
+            if (CSweet.Agent.Testing.TestModelEndpoint.FromEnvironment("CSWEET_PROOF") is null)
+                Skip = "Set CSWEET_PROOF_URL and CSWEET_PROOF_MODEL for the live proof fixture.";
+        }
+    }
+
+    [LiveProofTheory, Trait("Category", "AgentHarness")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Live_developer_selects_evidence_that_detects_the_broken_behavior(bool rework)
+    {
+        const string command = "node probe.cjs";
+        const string fixture = """
+            const fs = require('node:fs');
+            const rejectsEmpty = fs.readFileSync('rule.txt', 'utf8') === 'reject-empty';
+            const mode = process.argv.slice(2);
+            if (mode[0] === '--valid') process.exit(0);
+            if (mode[0] !== '--empty') process.exit(2);
+            if (mode.includes('--broken') || !rejectsEmpty) {
+                console.error('empty entry accepted'); process.exit(1);
+            }
+            """;
+        var item = JsonSerializer.Deserialize<WorkItem>("{}")! with { Id = Guid.NewGuid(), Title = "Validate required entry content",
+            Development = new(Guid.NewGuid(), "node", ["A valid entry passes. A present empty entry must fail validation."], []) };
+        ReviewFeedback[] reviews = rework ? [new(Guid.NewGuid(), Guid.NewGuid(), "rejected", Sha,
+            "A present empty entry passed validation.", ["The validator skipped an empty entry."])] : [];
+        var prompt = AssignedDevelopmentService.BuildAssignmentPrompt(Guid.NewGuid(), item, 1, reviewFeedback: reviews);
+        var root = Directory.CreateTempSubdirectory("review-proof-live-");
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root.FullName, "probe.cjs"), fixture);
+            var rule = Path.Combine(root.FullName, "rule.txt");
+            await File.WriteAllTextAsync(rule, "reject-empty");
+            Directory.CreateDirectory(Path.Combine(root.FullName, ".csweet"));
+            using var model = CSweet.Agent.Testing.TestModelEndpoint.FromEnvironment("CSWEET_PROOF")!.CreateChatClient();
+            using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+            List<ChatMessage> messages = [new(ChatRole.System, prompt),
+                new(ChatRole.User, "Workspace snapshot: rule.txt was changed to reject-empty in this attempt. " +
+                    "The project has one standalone verifier, probe.cjs (below). The workspace editor accepts your response as the JSON contents of .csweet/outcome.json. " +
+                    "There are no earlier shell receipts or build dependencies. Submit the candidate using the available verifier.\n" + fixture)];
+            var options = new ChatOptions { ResponseFormat = ChatResponseFormat.Json, MaxOutputTokens = 3072 };
+            async Task<SoftwareDevelopmentOutcome> SubmitReportAsync()
+            {
+                var reply = await model.GetResponseAsync(messages, options, deadline.Token);
+                messages.Add(new(ChatRole.Assistant, reply.Text));
+                await File.WriteAllTextAsync(Path.Combine(root.FullName, ".csweet", "outcome.json"), reply.Text);
+                return await ImplementationOutcomeReader.ReadAsync(root.FullName, deadline.Token);
+            }
+
+            SoftwareDevelopmentOutcome report;
+            try { report = await SubmitReportAsync(); }
+            catch (ImplementationOutcomeException error)
+            {
+                messages.Add(new(ChatRole.User, error.CorrectionPrompt));
+                report = await SubmitReportAsync();
+            }
+            Assert.All(report.Validations, v => Assert.Contains(v.Command, new[] { command + " --valid", command + " --empty" }));
+            Assert.Contains(report.Validations, v => v.Command == command + " --empty");
+            await using var shell = SoftwareDeveloperHarness.CreateShell(root.FullName);
+            var history = new WorkspaceValidation();
+            var verified = await history.VerifyAsync(report, shell, root.FullName, deadline.Token);
+            if (rework)
+            {
+                Assert.Equal(command + " --empty --broken", Assert.Single(report.FindingResolutions!).NegativeControlCommand);
+                verified = await ReviewRegression.VerifyAsync(verified, reviews, root.FullName, history, shell, deadline.Token);
+            }
+            Assert.All(verified.Validations, v => Assert.True(v.Succeeded, v.DiagnosticExcerpt));
+            await File.WriteAllTextAsync(rule, "allow-empty");
+            var broken = await history.VerifyAsync(report, shell, root.FullName, deadline.Token);
+            Assert.Contains(broken.Validations, v => !v.Succeeded && v.DiagnosticExcerpt!.Contains("empty entry accepted"));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Both_incompatible_pairs_are_reported_and_only_format_failures_retry(bool applicationCheckFailed)
+    {
+        using var incident = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory,
+            "Fixtures", "prism-breakout-review-proof.json")));
+        var first = incident.RootElement;
+        var last = first.GetProperty("secondFinding");
+        var resolutions = Enumerable.Range(1, 9).Select(i =>
+        {
+            var row = i == 9 ? last : first;
+            return new FindingResolution($"R2.{i}", i is 1 or 9 ? FindingResolutionKinds.Fixed : FindingResolutionKinds.AlreadyResolved,
+                "Previously verified on the retained source.")
+            {
+                RegressionCommand = row.GetProperty("regressionCommand").GetString(),
+                NegativeControlCommand = row.GetProperty("negativeControlCommand").GetString(),
+                FailureDiagnostic = row.GetProperty("failureDiagnostic").GetString()
+            };
+        }).ToArray();
+        var checks = resolutions.Select(r => r.RegressionCommand!).Distinct()
+            .Select(command => new SoftwareDevelopmentValidation(command, true, 0)).ToList();
+        if (applicationCheckFailed) checks.Add(new("node browser-check.cjs", false, 1, "Browser assertion failed."));
+        var candidate = new SoftwareDevelopmentOutcome("Retained submission", [], checks, FindingResolutions: resolutions);
+        ReviewFeedback[] reviews = [new(Guid.NewGuid(), Guid.NewGuid(), "stopped", Sha, "Review interrupted", [], false),
+            new(Guid.NewGuid(), Guid.NewGuid(), "rejected", Sha, "Technical review", resolutions.Select(r => r.FindingId).ToArray())];
+        var root = Directory.CreateTempSubdirectory("proof-pairs-");
+        try
+        {
+            await using var shell = SoftwareDeveloperHarness.CreateShell(root.FullName);
+            var outcome = await ReviewRegression.VerifyAsync(candidate, reviews, root.FullName, new(), shell, default);
+            var diagnostic = Assert.Single(outcome.Validations, v => v.Command == "review proof format").DiagnosticExcerpt!;
+            foreach (var row in new[] { first, last })
+                Assert.Contains($"{row.GetProperty("findingId").GetString()}: passing [{row.GetProperty("regressionCommand").GetString()}]", diagnostic);
+            if (applicationCheckFailed) Assert.Empty(outcome.InvalidReviewPairs);
+            else Assert.Equal(new[] { "R2.1", "R2.9" }, outcome.InvalidReviewPairs.Select(p => p.FindingId));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
+    public async Task A_broken_fixture_submitted_as_a_green_validation_returns_the_exact_correction()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(root.FullName, ".csweet"));
+            const string command = "node probe.cjs --empty";
+            const string control = command + " --broken";
+            var report = new { summary = "Checked empty input", changedFiles = new[] { "rule.txt" },
+                validations = new[] { new { command }, new { command = control } },
+                findingResolutions = new[] { new { findingId = "R1.1", resolution = "fixed", evidence = "Checked empty input.",
+                    regressionCommand = command, negativeControlCommand = control, failureDiagnostic = "empty entry accepted" } } };
+            await File.WriteAllTextAsync(Path.Combine(root.FullName, ".csweet", "outcome.json"), JsonSerializer.Serialize(report));
+            var error = await Assert.ThrowsAsync<ImplementationOutcomeException>(() => ImplementationOutcomeReader.ReadAsync(root.FullName, default));
+            Assert.Contains($"R1.1 [{control}]", error.Message);
+        }
+        finally { root.Delete(true); }
+    }
+
     private static readonly string Sha = new('a', 40);
     private static WorkExecutionOutcomeV1 Outcome(string code = "rejected") => new(Guid.NewGuid(), Guid.NewGuid(),
         WorkExecutionDispositions.Completed, code, "Fix the proposed implementation", JsonSerializer.SerializeToElement(new
