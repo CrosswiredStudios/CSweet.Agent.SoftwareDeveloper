@@ -13,6 +13,7 @@ internal sealed class WorkspaceProgress(Guid itemId, Func<object, CancellationTo
     int operationLimit = 500, string? workspacePath = null)
 {
     internal WorkspaceValidation Validations { get; } = new();
+    internal string? BrowserRuntimeProbe { get; set; }
     private readonly SemaphoreSlim _reports = new(1, 1);
     private readonly object _sync = new();
     private int _operations;
@@ -117,6 +118,14 @@ internal sealed class WorkspaceProgress(Guid itemId, Func<object, CancellationTo
             _repetitions = digest == _lastCommand ? _repetitions + 1 : 1;
             _lastCommand = digest;
             repeated = _repetitions;
+        }
+        if (PreparedBrowserRuntime.IsBlankPageDump(command))
+        {
+            await PublishAsync(operation, "Chromium blank-page DOM dump", "skipped", null, repeated, token, digest);
+            var diagnostic = BrowserRuntimeProbe is { Length: > 0 } probe
+                ? "Assigned worker startup probe: " + probe
+                : "Browser startup has not been verified for this assignment.";
+            return ($"Skipped the blank-page DOM dump. {diagnostic}\nUse check_browser_build on the project's static directory. No project validation ran for this command.", false, -1);
         }
         var label = command.Trim() switch
         {

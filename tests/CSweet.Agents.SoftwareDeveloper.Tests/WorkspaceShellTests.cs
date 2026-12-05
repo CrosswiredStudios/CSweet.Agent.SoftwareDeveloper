@@ -7,6 +7,15 @@ namespace CSweet.Agents.SoftwareDeveloper.Tests;
 
 public sealed class WorkspaceShellTests
 {
+    [Theory]
+    [InlineData("chromium --headless --dump-dom about:blank", true)]
+    [InlineData("\"$CHROME_BIN\" --dump-dom 'about:blank'", true)]
+    [InlineData("chromium --dump-dom http://localhost:8000", false)]
+    [InlineData("chromium --screenshot --dump-dom about:blank", false)]
+    [InlineData("echo --dump-dom about:blank", false)]
+    public void Blank_page_shortcut_only_applies_to_startup_diagnostics(string command, bool expected) =>
+        Assert.Equal(expected, PreparedBrowserRuntime.IsBlankPageDump(command));
+
     [Fact]
     public async Task Consecutive_policy_denials_are_bounded_and_allowed_work_resets_the_count()
     {
