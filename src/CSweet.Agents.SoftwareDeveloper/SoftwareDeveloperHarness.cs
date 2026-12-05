@@ -160,7 +160,7 @@ internal static class SoftwareDeveloperHarness
                 catch (ImplementationOutcomeException error) when (!reportCorrectionTurn.HasValue)
                 {
                     reportCorrectionTurn = turn + 1;
-                    prompt = error.Message + "\nCorrect .csweet/outcome.json with the workspace tools. Preserve the implementation and the commands actually run.";
+                    prompt = error.CorrectionPrompt;
                     continue;
                 }
             }

@@ -1,0 +1,12 @@
+{
+  "findingId": "R2.1",
+  "regressionCommand": "node scripts/verify-entry-loop.mjs --negative-control-exit-code-self-test",
+  "negativeControlCommand": "node scripts/verify-entry-loop.mjs --negative-control negative-control-exit-codes-collapse-not-live-to-tripped",
+  "failureDiagnostic": "ASSERTION_NOT_LIVE must be 3, found 1",
+  "secondFinding": {
+    "findingId": "R2.9",
+    "regressionCommand": "node scripts/verify-entry-loop.mjs --self-test",
+    "negativeControlCommand": "node scripts/verify-entry-loop.mjs --negative-control negative-control-exit-codes-collapse-not-live-to-tripped",
+    "failureDiagnostic": "ASSERTION_NOT_LIVE must be 3, found 1"
+  }
+}
