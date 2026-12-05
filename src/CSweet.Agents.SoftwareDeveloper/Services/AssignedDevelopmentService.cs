@@ -241,6 +241,7 @@ internal sealed partial class AssignedDevelopmentService(
         await sizing.BeforeCommandAsync("build", cancellationToken);
         var browserRuntime = BrowserSmokeCheck.Required(item) || BrowserScenarioCheck.Required(item)
             ? await BrowserSmokeCheck.ProbeRuntimeAsync(workspacePath, shell, cancellationToken) : null;
+        progress.BrowserRuntimeProbe = browserRuntime;
         using var chatClient = await _chatClients.CreateAsync(context, cancellationToken, ModelCallKinds.Implementation);
         var workflow = await DevelopmentWorkflow.LoadAsync(workspacePath,
             $"development/execution/{workspace.WorkspaceId:N}/{assignmentRevision}/{item.PlanningRevision}", item.Id, context, cancellationToken);

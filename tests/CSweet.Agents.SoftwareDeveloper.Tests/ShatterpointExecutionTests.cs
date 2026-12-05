@@ -120,7 +120,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         RunWithBrowserAsync(BrowserDeliveryRecipeTests.ChromiumFactAttribute.Executable!, "submit-omitted");
 
     [BrowserDeliveryRecipeTests.ChromiumFact, Trait("Category", "AgentHarness")]
-    public Task Static_submission_runs_declared_browser_check_without_a_lockfile_or_build() =>
+    public Task Static_submission_recovers_from_blank_page_dump_and_checks_the_actual_build() =>
         RunWithBrowserAsync(BrowserDeliveryRecipeTests.ChromiumFactAttribute.Executable!, "submit-static");
 
     private async Task RunWithBrowserAsync(string executable, string mode)
@@ -806,8 +806,15 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             }
             else if (mode == "submit-static")
             {
-                if (calls == 2) action = Write("web/site/index.html", "<canvas></canvas>");
-                else if (calls == 3) action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new { summary = "Static startup page",
+                if (calls == 2) action = Call("execute_workspace_command", new { command =
+                    "/usr/lib/csweet/toolchains/node-typescript/browsers/chromium-1234/chrome-linux64/chrome --headless --no-sandbox --disable-dev-shm-usage --user-data-dir=/tmp/csweet-diag-profile --dump-dom about:blank" });
+                else if (calls == 3)
+                {
+                    Assert.Contains("Assigned worker startup probe:", observed);
+                    Assert.Contains("check_browser_build", observed);
+                    action = Write("web/site/index.html", "<canvas></canvas>");
+                }
+                else if (calls == 4) action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new { summary = "Static startup page",
                     changedFiles = new[] { "web/site/index.html" }, browserBuildDirectory = "web/site", validations = Array.Empty<object>() }));
                 else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
             }

@@ -6,6 +6,25 @@ internal sealed record PreparedBrowserRuntime(string CachePath, string Executabl
     internal const string ImageRoot = "/usr/lib/csweet/toolchains/node-typescript";
     private static readonly Lazy<PreparedBrowserRuntime?> Prepared = new(() => Discover(ImageRoot));
 
+    // A blank-page dump tests browser startup only. Chromium's dump mode can hang
+    // even after the assigned worker's bounded startup probe has already succeeded.
+    internal static bool IsBlankPageDump(string command)
+    {
+        var args = command.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (args.Length < 3 || !args.Contains("--dump-dom", StringComparer.Ordinal) ||
+            !args.Any(arg => arg.Trim('"', '\'') == "about:blank") ||
+            !args.Skip(1).All(IsStartupArgument))
+            return false;
+        var executable = args[0].Trim('"', '\'').Replace('\\', '/').Split('/')[^1];
+        return executable is "chrome" or "chrome.exe" or "chromium" or "chromium-browser" or
+            "google-chrome" or "chrome-headless-shell" or "$CHROMIUM_PATH" or "$CHROME_BIN";
+    }
+
+    private static bool IsStartupArgument(string argument) => argument.Trim('"', '\'') is
+        "about:blank" or "--dump-dom" or "--headless" or "--headless=new" or "--no-sandbox" or
+        "--disable-dev-shm-usage" or "--disable-gpu" or "--no-first-run" ||
+        argument.StartsWith("--user-data-dir=", StringComparison.Ordinal);
+
     internal static void Configure(IDictionary<string, string?> environment)
     {
         if (SelectedExecutable() is not { } path) return;
