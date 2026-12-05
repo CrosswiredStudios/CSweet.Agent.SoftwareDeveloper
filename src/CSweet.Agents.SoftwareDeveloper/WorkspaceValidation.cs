@@ -111,7 +111,8 @@ internal sealed class WorkspaceValidation
         }
         if (IsStandalone(command))
         {
-            var diagnostic = result.ExitCode == 0 ? null : new string((result.Stderr + "\n" + result.Stdout)
+            var diagnostic = result.ExitCode == 0 ? (command == ActionVerification.Command ?
+                result.Stdout.Split('\n').LastOrDefault(line => line.StartsWith("ACTION_CHECKS_PASSED ", StringComparison.Ordinal) && line.Length <= 6000)?.TrimEnd('\r') : null) : new string((result.Stderr + "\n" + result.Stdout)
                 .Where(x => !char.IsControl(x) || x is '\n' or '\r' or '\t').TakeLast(6000).ToArray());
             _receipts[command] = (source, new(command, !result.TimedOut && result.ExitCode == 0, result.ExitCode, diagnostic));
             if (!result.TimedOut && result.ExitCode is > 0 and < 126 && diagnostic is not null)

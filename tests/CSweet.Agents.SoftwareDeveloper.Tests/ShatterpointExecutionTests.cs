@@ -136,7 +136,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     }
 
     internal async Task RunAssignedAsync(bool python, string? mode = null, WorkExecutionAssignment? delivery = null,
-        Action<AgentWorkResult>? report = null, byte[]? restore = null, Action<byte[]>? save = null)
+        Action<AgentWorkResult>? report = null, byte[]? restore = null, Action<byte[]>? save = null,
+        VerificationTrial? trial = null, InvoiceFixture? invoice = null)
     {
         var command = python ? "python -m unittest" : "pnpm run typecheck";
         var unchanged = mode is "orphan-publication" or "different-publication" or "correct-finding-report" or "new-assignment-branch";
@@ -241,6 +242,21 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             fixture["build/index.html"] = TestPage("r").Replace("<body>", "<body><canvas></canvas>");
             fixture["observation-start-screen.md"] = "# Start screen observations\n";
         }
+        if (trial is not null)
+        {
+            command = "python verify.py";
+            module = "checks.json";
+            fixture.Clear();
+            fixture["verify.py"] = trial.Verifier;
+            fixture[module] = "{\"steps\":[]}";
+        }
+        if (invoice is not null)
+        {
+            module = "rules.json";
+            command = ActionVerification.Command;
+            fixture.Clear();
+            foreach (var file in invoice.BaseFiles) fixture[file.Key] = file.Value;
+        }
         using (var zip = new ZipArchive(source, ZipArchiveMode.Create, true))
             foreach (var (file, content) in fixture)
             {
@@ -251,6 +267,10 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         var root = PlatformGitWorkspaceClient.LocalWorkspacePath(workspace);
         var item = Empty<WorkItem>() with { Id = delivery?.TaskItemId ?? Guid.NewGuid(), Title = "Connect scene and player modules",
             Development = new(Guid.NewGuid(), "linux", ["Use the project check"], ["Scene can construct the player"]) };
+        if (trial is not null) item = item with { Title = trial.Title, Description = trial.Ticket,
+            Development = item.Development! with { Requirements = [trial.Ticket], AcceptanceCriteria = [trial.Criterion] } };
+        if (invoice is not null) item = item with { Title = "Collect a reserved invoice exactly once", Description = InvoiceFixture.Requirement,
+            Development = item.Development! with { Requirements = [InvoiceFixture.Requirement], AcceptanceCriteria = [InvoiceFixture.Criterion] } };
         if (browserTest || mode == "report-corrected") item = item with { Planning = new WorkItemPlanningSpecification([], ["One key event is observed"])
             { Verifications = [new("browser-smoke"), new("browser-interaction") { CriterionIndexes = [0] }] } };
         if (submission || mode == "submit-static") item = item with { Planning = new WorkItemPlanningSpecification([], ["Display the startup canvas"])
@@ -293,12 +313,13 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     r.ConditionCodes, r.DecisionFingerprint, r.OpenCommitmentCorrelations, r.AttentionReviewId, r.Payload,
                     (states.GetValueOrDefault(r.StateKey)?.Revision ?? 0) + 1, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow)))
             .RegisterCapability<PrepareGitWorkspaceRequest, GitWorkspaceResult>(GitWorkspaceCapabilities.Prepare, (_, _) => Task.FromResult(
-                new GitWorkspaceResult(workspace, item.Id, "/remote", item.Development.RepositoryId, "InternalGit", "BranchOnly", new string('a', 40), "Ready", false)
+                new GitWorkspaceResult(workspace, item.Id, "/remote", item.Development.RepositoryId, "InternalGit", "BranchOnly", invoice?.Target ?? new string('a', 40), "Ready", false)
                 { BranchName = mode == "new-assignment-branch" ? "work/fixture" : null }))
             .RegisterCapability<GitWorkspaceSyncRequest, GitWorkspaceSyncResult>(PlatformGitWorkspaceClient.SyncCapability, (r, _) =>
             {
                 if (r.Direction == "pull") return Task.FromResult(new GitWorkspaceSyncResult(restore ?? source.ToArray()));
                 save?.Invoke(r.Archive!);
+                if (invoice is not null) invoice.Snapshot = r.Archive!;
                 var digest = Convert.ToHexStringLower(SHA256.HashData(r.Archive!));
                 if (mode == "empty-stop")
                 {
@@ -313,12 +334,12 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     History = r.IncludeHistory ? new(item.Development.RepositoryId, new string('a', 40),
                         new string(mode == "different-publication" ? 'c' : 'a', 40), new string('b', 40),
                         "work/retained", "main", null, true, [], null) : null } : new GitWorkspaceInspection(workspace, "Modified", true,
-                    mode == "long-evidence" ? Enumerable.Range(0, 100).Select(i => $"src/{new string('a', 110)}/{i}.py").ToArray() : [module], [])))
+                    mode == "long-evidence" ? Enumerable.Range(0, 100).Select(i => $"src/{new string('a', 110)}/{i}.py").ToArray() : invoice?.ChangedFiles() ?? [module], [])))
             .RegisterCapability<PublishGitWorkspaceRequest, GitWorkspacePublication>(GitWorkspaceCapabilities.Publish, (r, _) =>
             {
                 publications.Add(r);
                 return Task.FromResult(new GitWorkspacePublication(Guid.NewGuid(), workspace, item.Development.RepositoryId, "InternalGit",
-                    "BranchOnly", "work/fixture", new string('b', 40), null, "Published"));
+                    "BranchOnly", "work/fixture", invoice?.Publish(r) ?? new string('b', 40), null, "Published"));
             })
             .RegisterCapability<CommentOnWorkItemRequest, WorkItemComment>(WorkManagementCapabilityNames.ItemComment,
                 (request, _) => {
@@ -341,7 +362,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             .RegisterCapability<CleanupGitWorkspaceRequest, GitWorkspaceCleanupResult>(GitWorkspaceCapabilities.Cleanup,
                 (_, _) => Task.FromResult(new GitWorkspaceCleanupResult(workspace, false, null)));
         using var model = new DiagnosticClient(command, module, check, python,
-            mode is "orphan-publication" or "different-publication" or "long-evidence" or "new-assignment-branch" ? null : mode, () => savedFinalBatch);
+            mode is "orphan-publication" or "different-publication" or "long-evidence" or "new-assignment-branch" ? null : mode, () => savedFinalBatch, trial, invoice);
         var installation = Guid.NewGuid();
         var host = new AgentTestHost(new SoftwareDeveloperAgent(model), runtime, installationId: installation.ToString());
         var settings = new Dictionary<string, JsonElement> { ["llmProviderId"] = JsonSerializer.SerializeToElement(Guid.NewGuid().ToString()),
@@ -353,6 +374,17 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             try { result = await host.ExecuteCapabilityAsync(WorkManagementCapabilityNames.ExecutionRun, assignment); }
             finally { output.WriteLine(model.LastCheck); }
             report?.Invoke(result);
+            if (invoice is not null)
+            {
+                invoice.Finish(item, result, publications.Count);
+                return;
+            }
+            if (trial is not null)
+            {
+                trial.Published = publications.Count == 1;
+                Assert.True(publications.Count <= 1);
+                return;
+            }
             if (mode == "queue-still-busy")
             {
                 Assert.False(result.Succeeded);
@@ -564,7 +596,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         """;
 
     private sealed class DiagnosticClient(string command, string module, string scene, bool python, string? mode,
-        Func<bool> finalBatchSaved) : IChatClient, IAgentLlmClientFactory
+        Func<bool> finalBatchSaved, VerificationTrial? trial = null, InvoiceFixture? invoice = null) : IChatClient, IAgentLlmClientFactory
     {
         private int calls, callsAfterToolLimit;
         public int Calls => calls;
@@ -595,6 +627,25 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 JsonSerializer.Deserialize<Dictionary<string, object?>>(JsonSerializer.Serialize(args))!);
             FunctionCallContent Write(string fileName, string content) => Call("file_access_write", new { fileName, content, overwrite = true });
             FunctionCallContent action;
+            if (invoice is not null)
+            {
+                foreach (var update in (await invoice.NextAsync(messages, options, cancellationToken)).ToChatResponseUpdates())
+                    yield return update;
+                yield break;
+            }
+            if (trial is not null)
+            {
+                if (calls == 1) action = Call("record_execution_plan", new { steps = new[] {
+                    new { requirement = "Inspect the contract", verification = "Read the ticket" },
+                    new { requirement = "Exercise the public behavior", verification = command },
+                    new { requirement = "Publish observed evidence", verification = command } } });
+                else if (calls == 2) action = Write(module, await trial.AuthorAsync(messages, options, cancellationToken));
+                else if (calls == 3) action = Call("execute_workspace_command", new { command });
+                else if (calls == 4) action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
+                    summary = "Submitted the contract checks.", changedFiles = new[] { module }, validations = new[] { new { command } } }));
+                else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
+                yield return new(ChatRole.Assistant, [action]); yield break;
+            }
             if (mode == "no-plan") { yield return new(ChatRole.Assistant, "I will start shortly"); yield break; }
             if (options?.Tools is not { Count: > 0 }) ToolFreeCalls++;
             var iterationCap = SoftwareDeveloperHarness.MaximumIterationsPerRequest;

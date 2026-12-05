@@ -275,6 +275,8 @@ internal sealed partial class AssignedDevelopmentService(
                 resumeSummary: progress.Validations.Summary(workspacePath)), BrowserSmokeCheck.Required(item) ? browser : null, workflow);
         harnessOptions.ChatOptions.Tools.Add(scenarios.Tool());
         if (BrowserScenarioCheck.Required(item)) workflow.FirstBrowserCheck = scenarios.TryFirstBuildAsync;
+        var actions = await ActionVerification.OpenAsync(workspacePath, cancellationToken);
+        if (actions is not null) harnessOptions.ChatOptions.Tools.Add(actions);
         AIAgent harness = progress.Attach(workflow.CreateHarness(chatClient, discussion.Attach(
             await CalendarHarness.ConfigureAsync(context, harnessOptions, cancellationToken))));
         harness = discussion.AttachPauseGuard(harness);
@@ -284,7 +286,7 @@ internal sealed partial class AssignedDevelopmentService(
             cancellationToken);
         // A prior attempt's report must not satisfy this attempt after an incomplete model turn.
         File.Delete(Path.Combine(workspacePath, ".csweet", "outcome.json"));
-        var hasRuntimeChecks = BrowserSmokeCheck.Required(item) || BrowserScenarioCheck.Required(item);
+        var hasRuntimeChecks = actions is not null || BrowserSmokeCheck.Required(item) || BrowserScenarioCheck.Required(item);
         async Task<SoftwareDevelopmentOutcome> ReadReportAsync(CancellationToken token)
         {
             var report = await ReadCheckpointedOutcomeAsync(workspacePath,
@@ -297,7 +299,7 @@ internal sealed partial class AssignedDevelopmentService(
                         "Check the retained code and cite evidence for each finding. Use already-resolved for a correction present before this attempt, " +
                         "disputed for an incorrect finding, or needs-decision for an unresolved decision.");
             }
-            return report;
+            return actions is null ? report : await actions.VerifyAsync(report, progress, shell, workflow, token);
         }
         var session = await harness.CreateSessionAsync(cancellationToken);
         SoftwareDevelopmentOutcome? outcome;
@@ -312,7 +314,7 @@ internal sealed partial class AssignedDevelopmentService(
                 "\nCurrent trusted resource policy: " + JsonSerializer.Serialize(context.Resources) + ". Use request_workload_memory before a heavy command when evidence indicates a larger VM is needed.\n" +
                 "\n" + browserRuntime + "\n" + BrowserDeliveryRecipe.GuidanceReference +
                 "\n" + BrowserSmokeCheck.AssignmentNote(item) +
-                "\n" + BrowserScenarioCheck.AssignmentNote(item),
+                "\n" + BrowserScenarioCheck.AssignmentNote(item) + (actions is null ? "" : "\n" + ActionVerification.Guidance),
                 workspacePath,
                 cancellationToken, token => context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, token,
                     resumeSummary: progress.Validations.Summary(workspacePath)),

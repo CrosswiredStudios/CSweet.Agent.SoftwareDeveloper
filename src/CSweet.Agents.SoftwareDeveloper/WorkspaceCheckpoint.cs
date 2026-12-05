@@ -64,7 +64,7 @@ internal sealed class WorkspaceCheckpoint(Func<CancellationToken, Task> checkpoi
 
     private static bool ChangesSource(FunctionInvocationContext context)
     {
-        if (context.Function.Name == "execute_workspace_command") return true;
+        if (context.Function.Name is "execute_workspace_command" or "record_action_checks") return true;
         if (context.Function.Name is not ("file_access_write" or "file_access_replace" or
             "file_access_replace_lines" or "file_access_delete")) return false;
         // SDK snapshots deliberately exclude completion reports.

@@ -2,9 +2,9 @@ using System.Text.Json;
 
 namespace CSweet.Agents.SoftwareDeveloper;
 
-internal sealed class ImplementationOutcomeException(string message) : InvalidOperationException(message)
+internal sealed class ImplementationOutcomeException(string message, bool allowImplementationRepair = false) : InvalidOperationException(message)
 {
-    internal string CorrectionPrompt => Message + "\nCorrect .csweet/outcome.json with the workspace tools. Preserve the implementation and the commands actually run.";
+    internal string CorrectionPrompt => allowImplementationRepair ? Message : Message + "\nCorrect .csweet/outcome.json with the workspace tools. Preserve the implementation and the commands actually run.";
 }
 
 internal static class ImplementationOutcomeReader

@@ -15,6 +15,7 @@ internal sealed record ExecutionBudget
     public long ReportedOutputTokens { get; init; }
     public int LastImprovementTurn { get; init; }
     public bool Extended { get; init; }
+    public bool ActionCorrectionOffered { get; init; }
     public string[] Observations { get; init; } = [];
     public Dictionary<string, int> FailureCounts { get; init; } = new(StringComparer.Ordinal);
     public int LatestFailureCount { get; init; }
@@ -33,7 +34,15 @@ internal sealed partial class DevelopmentWorkflow
     {
         if (Budget.Attempt == attempt) return;
         // A new authorized attempt may repair a stopped assignment. Keep its evidence and lifetime spend.
-        Budget = Budget with { Attempt = attempt, Turns = 0, LastImprovementTurn = 0, Extended = false };
+        Budget = Budget with { Attempt = attempt, Turns = 0, LastImprovementTurn = 0, Extended = false, ActionCorrectionOffered = false };
+    }
+
+    internal async Task<bool> TryOfferActionCorrectionAsync(CancellationToken token)
+    {
+        if (Budget.ActionCorrectionOffered) return false;
+        Budget = Budget with { ActionCorrectionOffered = true };
+        await SaveAsync(token);
+        return true;
     }
 
     internal void ReconcileVerifiedChecks(CSweet.Agent.SDK.WorkspaceResumeSummary summary)
