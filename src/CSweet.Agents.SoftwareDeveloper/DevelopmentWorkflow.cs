@@ -147,7 +147,7 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
             Budget = Budget with { ToolCalls = Budget.ToolCalls + 1,
                 PeakToolIteration = Math.Max(Budget.PeakToolIteration, _toolIteration) };
             var name = invocation.Function.Name;
-            var workspace = name.StartsWith("file_access_", StringComparison.Ordinal) || name is "execute_workspace_command" or "execute_workspace_commands";
+            var workspace = name.StartsWith("file_access_", StringComparison.Ordinal) || name is "execute_workspace_command" or "execute_workspace_commands" or "record_action_checks";
             var inspection = name is "file_access_read" or "file_access_read_lines" or "file_access_ls" or "file_access_grep" or "search_source_context";
             workspace |= inspection;
             if (workspace && !inspection && Plan is null)
