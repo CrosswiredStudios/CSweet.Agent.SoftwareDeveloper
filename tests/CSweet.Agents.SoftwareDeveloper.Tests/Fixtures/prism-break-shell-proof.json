@@ -1,0 +1,6 @@
+{
+  "findingId": "R1.2",
+  "regressionCommand": "node scripts/verify-shell-page.mjs",
+  "negativeControlCommand": "node scripts/verify-shell-page.mjs --broken-fixture",
+  "failureDiagnostic": "CONTROL_REJECTED live page DOM must contain an executable <canvas id=\"shell\"> element (observed canvasFound=false, canvasIsHtmlCanvas=false) at http://127.0.0.1:36759/"
+}

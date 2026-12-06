@@ -142,7 +142,7 @@ Development is blocked: {headline}
 
     // Diagnostics are untrusted output. Keep useful relative file names, commands, and error
     // codes, but omit credentials, endpoint URLs, absolute host paths, and stack traces.
-    internal static string BlockerExcerpt(string value, int limit)
+    internal static string BlockerExcerpt(string value, int limit, bool markdown = true)
     {
         value = Regex.Replace(value, @"(?im)^\s*at\s+.*$", "");
         value = Regex.Replace(value, @"(?i)\bBearer\s+\S+", "Bearer [redacted]");
@@ -151,7 +151,7 @@ Development is blocked: {headline}
         value = Regex.Replace(value, @"(?<!\S)(?:[A-Za-z]:[\\/]|/(?:var|tmp|home|workspace|usr|etc)/)\S+", "[path]");
         value = Regex.Replace(value, @"[\x00-\x1f]+", " ").Trim();
         // Prevent diagnostic text from creating Markdown links, images, or HTML.
-        value = Regex.Replace(value, @"([\\`*_{}\[\]<>])", @"\$1");
+        if (markdown) value = Regex.Replace(value, @"([\\`*_{}\[\]<>])", @"\$1");
         return value.Length <= limit ? value : value[..limit] + "â€¦";
     }
 
@@ -286,18 +286,18 @@ Development is blocked: {headline}
         return $"Please {string.Join(" and ", steps)}. Then retry the ticket so I can run the checks again.";
     }
 
-    private static string ValidationTechnicalDetails(IEnumerable<SoftwareDevelopmentValidation> failed) =>
+    private static string ValidationTechnicalDetails(IEnumerable<SoftwareDevelopmentValidation> failed, bool markdown = true) =>
         "### Technical details" + Environment.NewLine + Environment.NewLine +
         string.Join(Environment.NewLine, failed.Take(20).Select(x =>
-            $"- [{FailureKind(x)}] {BlockerExcerpt(x.Command, 300)} exited {x.ExitCode}: {BlockerExcerpt(x.DiagnosticExcerpt ?? "No diagnostic excerpt.", 600)}"));
+            $"- [{FailureKind(x)}] {BlockerExcerpt(x.Command, 300, markdown)} exited {x.ExitCode}: {BlockerExcerpt(x.DiagnosticExcerpt ?? "No diagnostic excerpt.", 600, markdown)}"));
 
-    internal static string FailedValidationSummary(SoftwareDevelopmentOutcome outcome)
+    internal static string FailedValidationSummary(SoftwareDevelopmentOutcome outcome, bool markdown = true)
     {
         if (outcome.InvalidReviewPairs.Count != 0) return ReviewRegression.PairSummary(outcome.InvalidReviewPairs);
         var failed = outcome.Validations.Where(x => !x.Succeeded || x.ExitCode != 0).ToList();
         return ValidationExplanation(failed) +
             $"{Environment.NewLine}{Environment.NewLine}{ValidationNextStep(failed)}" +
-            $"{Environment.NewLine}{Environment.NewLine}{ValidationTechnicalDetails(failed)}";
+            $"{Environment.NewLine}{Environment.NewLine}{ValidationTechnicalDetails(failed, markdown)}";
     }
 
     internal static string SanitizeBlocker(string value)

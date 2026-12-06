@@ -48,6 +48,9 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     [InlineData("review-red-green")]
     [InlineData("review-control")]
     [InlineData("review-wrong-control")]
+    [InlineData("review-volatile-diagnostic")]
+    [InlineData("review-volatile-uncorrected")]
+    [InlineData("review-volatile-relabeled")]
     [InlineData("review-replaced-argument")]
     public Task Prism_Breaker_resubmission_requires_the_reported_failure(string mode) => RunAssignedAsync(true, mode);
 
@@ -83,6 +86,10 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     private static readonly JsonElement SubmittedProof = JsonSerializer.Deserialize<JsonElement>(File.ReadAllText(
         Path.Combine(AppContext.BaseDirectory, "Fixtures", "prism-breakout-review-proof.json")));
     private static string ProofCommand => SubmittedProof.GetProperty("regressionCommand").GetString()!;
+    private static readonly JsonElement ShellProof = JsonSerializer.Deserialize<JsonElement>(File.ReadAllText(
+        Path.Combine(AppContext.BaseDirectory, "Fixtures", "prism-break-shell-proof.json")));
+    private const string StableAssertion = "observed canvasFound=false, canvasIsHtmlCanvas=false";
+    private static bool VolatileProof(string? mode) => mode?.StartsWith("review-volatile-", StringComparison.Ordinal) == true;
     private const string FixtureArgument = "--negative-control negative-control-exit-codes-collapse-not-live-to-tripped";
     private static string ReplacedControl => SubmittedProof.GetProperty("negativeControlCommand").GetString()!;
     private static string IncidentReport => File.ReadAllText(Path.Combine(
@@ -165,6 +172,16 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 const broken = process.argv.includes('negative-control-exit-codes-collapse-not-live-to-tripped');
                 if (broken) { console.error('ASSERTION_NOT_LIVE must be 3, found 1'); process.exit(1); }
                 if (!process.argv.includes('--negative-control-exit-code-self-test')) process.exit(2);
+                """;
+        }
+        if (VolatileProof(mode))
+        {
+            command = ShellProof.GetProperty("regressionCommand").GetString()!;
+            fixture["scripts/verify-shell-page.mjs"] = """
+                if (process.argv.includes('--broken-fixture')) {
+                    console.error('CONTROL_REJECTED live page DOM must contain an executable <canvas id="shell"> element (observed canvasFound=false, canvasIsHtmlCanvas=false) at http://127.0.0.1:42017/');
+                    process.exit(1);
+                }
                 """;
         }
         if (mode == "large-read") fixture["scenario-loader.ts"] = string.Concat(Enumerable.Repeat("// scene\n", 18000)) + "const launchGate = false;";
@@ -478,10 +495,18 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     Assert.Equal(ReplacedControl, pair.GetProperty("negativeControlCommand").GetString());
                     Assert.Equal(saves.Last().Digest, outcome.Output.GetProperty("checkpoint").GetString());
                 }
-                else if (mode == "review-wrong-control")
+                else if (mode is "review-volatile-uncorrected" or "review-volatile-relabeled" or "review-wrong-control")
                 {
                     Assert.Empty(publications);
                     Assert.Equal("blocked", outcome.OutcomeCode);
+                    if (VolatileProof(mode)) Assert.Equal(1, model.ReportCorrections);
+                    if (mode == "review-volatile-relabeled") Assert.Contains("relabeled", outcome.Summary);
+                }
+                else if (VolatileProof(mode))
+                {
+                    Assert.Equal("code-published", outcome.OutcomeCode);
+                    Assert.Equal(1, model.ReportCorrections);
+                    Assert.Contains(StableAssertion, Assert.Single(Assert.Single(publications).Validations!).DiagnosticExcerpt);
                 }
                 else
                 {
@@ -657,6 +682,10 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     new { requirement = "Deliver checked module", verification = "Verify saved receipt" } } });
             else if (mode?.StartsWith("review-", StringComparison.Ordinal) == true)
             {
+                var repair = VolatileProof(mode) && messages.Any(m => m.Role == ChatRole.User &&
+                    m.Text.Contains("Observed control output", StringComparison.Ordinal) && m.Text.Contains(StableAssertion, StringComparison.Ordinal));
+                if (repair && !messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>()
+                    .Any(c => c.Name == "file_access_write")) ReportCorrections++;
                 if (calls == 2 && mode == "review-red-green")
                     action = Call("execute_workspace_command", new { command });
                 else if (calls == (mode == "review-red-green" ? 3 : 2))
@@ -665,9 +694,12 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
                 else action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
                     summary = "Restricted Enter to the canvas.", changedFiles = new[] { module }, validations = new[] { new { command } },
-                    findingResolutions = new[] { new { findingId = "R1.1", resolution = "fixed", evidence = "Checked body and canvas input.",
-                        regressionCommand = command, failureDiagnostic = command == ProofCommand ? "ASSERTION_NOT_LIVE must be 3, found 1" : "body Enter emitted ball-launched",
+                    findingResolutions = new[] { new { findingId = "R1.1", resolution = repair && mode == "review-volatile-relabeled" ? "already-resolved" : "fixed", evidence = "Checked body and canvas input.",
+                        regressionCommand = command, failureDiagnostic = VolatileProof(mode)
+                            ? (repair && mode == "review-volatile-diagnostic" ? StableAssertion : ShellProof.GetProperty("failureDiagnostic").GetString())
+                            : command == ProofCommand ? "ASSERTION_NOT_LIVE must be 3, found 1" : "body Enter emitted ball-launched",
                         negativeControlCommand = mode switch {
+                            _ when VolatileProof(mode) => ShellProof.GetProperty("negativeControlCommand").GetString(),
                             "review-red-green" => null,
                             "review-replaced-argument" => ReplacedControl,
                             "review-repaired-pair" => command + " " + FixtureArgument,

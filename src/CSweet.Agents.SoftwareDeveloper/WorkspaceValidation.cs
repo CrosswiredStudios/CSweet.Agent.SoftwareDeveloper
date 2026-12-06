@@ -85,14 +85,25 @@ internal sealed class WorkspaceValidation
         Func<SoftwareDevelopmentOutcome, CancellationToken, Task<SoftwareDevelopmentOutcome>> repair, CancellationToken token,
         Func<SoftwareDevelopmentOutcome, CancellationToken, Task<SoftwareDevelopmentOutcome>>? verifyCandidate = null)
     {
+        var controlCorrectionOffered = false;
         for (var pass = 0; ; pass++)
         {
             token.ThrowIfCancellationRequested();
             outcome = verifyCandidate is null ? await VerifyAsync(outcome, shell, root, token) : await verifyCandidate(outcome, token);
             if (outcome.Validations.Count > 0 && outcome.Validations.All(x => x.Succeeded && x.ExitCode == 0) ||
-                pass == 2 || DevelopmentDiagnostics.MissingToolDecision(outcome, "current ticket") is not null)
+                pass == 2 || controlCorrectionOffered ||
+                DevelopmentDiagnostics.MissingToolDecision(outcome, "current ticket") is not null)
                 return outcome;
-            outcome = await repair(outcome, token);
+            var verified = outcome;
+            controlCorrectionOffered = verified.UnprovenFixes.Count > 0;
+            outcome = await repair(verified, token);
+            foreach (var finding in verified.UnprovenFixes)
+            {
+                if (outcome.FindingResolutions?.Any(r => r.FindingId == finding &&
+                    r.Resolution is FindingResolutionKinds.Fixed or FindingResolutionKinds.NeedsDecision) == true) continue;
+                return verified with { Validations = [.. verified.Validations, new("regression " + finding, false, -1,
+                    "The correction removed or relabeled a fix whose behavioral proof failed. Independent evidence is still required.")] };
+            }
         }
     }
 

@@ -143,6 +143,86 @@ public sealed class ReviewFeedbackTests
         finally { root.Delete(true); }
     }
 
+    [LiveProofTheory, Trait("Category", "AgentHarness")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Live_developer_verifies_a_stable_assertion_across_runs(bool recovering)
+    {
+        const string command = "node receipt.cjs";
+        const string control = command + " --broken";
+        const string marker = "RECEIPT_MISSING_REQUIRED_TOTAL";
+        var root = Directory.CreateTempSubdirectory("receipt-proof-");
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(root.FullName, ".csweet"));
+            await File.WriteAllTextAsync(Path.Combine(root.FullName, "receipt.cjs"),
+                "if (process.argv.includes('--broken')) { console.error('" + marker + " for run ' + process.pid); process.exit(1); }");
+            var item = JsonSerializer.Deserialize<WorkItem>("{}")! with { Id = Guid.NewGuid(), Title = "Reject a receipt missing its total",
+                Development = new(Guid.NewGuid(), "node", ["A missing receipt total must be rejected."], []) };
+            ReviewFeedback[] reviews = [new(Guid.NewGuid(), Guid.NewGuid(), "rejected", Sha, "Receipt validation",
+                ["The missing total was accepted."])];
+            var prompt = AssignedDevelopmentService.BuildAssignmentPrompt(Guid.NewGuid(), item, 1, reviewFeedback: reviews);
+            var stale = new FindingResolution("R1.1", "fixed", "Verify the missing-total check.") {
+                RegressionCommand = command, NegativeControlCommand = control, FailureDiagnostic = marker + " for run 999999999"
+            };
+            var report = new SoftwareDevelopmentOutcome("Fixed receipt validation.", ["receipt.cjs"],
+                [new(command, true, 0)], FindingResolutions: [stale]);
+            await using var shell = SoftwareDeveloperHarness.CreateShell(root.FullName);
+            var history = new WorkspaceValidation();
+            using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(4));
+            var green = await history.VerifyAsync(report, shell, root.FullName, deadline.Token);
+            var details = "The unchanged passing command has no earlier failing receipt. The separate broken fixture exited 1 and printed " + marker + " for run 999999999.";
+            if (recovering)
+            {
+                var rejected = await ReviewRegression.VerifyAsync(green, reviews, root.FullName, history, shell, deadline.Token);
+                Assert.Equal("R1.1", Assert.Single(rejected.UnprovenFixes));
+                details = "Retained .csweet/outcome.json: " + JsonSerializer.Serialize(report, JsonSerializerOptions.Web) +
+                    AssignedDevelopmentService.ValidationRepairPrompt(rejected);
+            }
+            using var model = CSweet.Agent.Testing.TestModelEndpoint.FromEnvironment("CSWEET_PROOF")!.CreateChatClient();
+            List<ChatMessage> messages = [new ChatMessage(ChatRole.System, prompt),
+                new ChatMessage(ChatRole.User, "You fixed the missing receipt total in receipt.cjs. Its passing command is " + command +
+                    " and its broken fixture is " + control + ". The editor accepts one complete JSON outcome.\n" + details)];
+            async Task<SoftwareDevelopmentOutcome> SubmitAsync()
+            {
+                var reply = await model.GetResponseAsync(messages,
+                    new ChatOptions { ResponseFormat = ChatResponseFormat.Json, MaxOutputTokens = 2048 }, deadline.Token);
+                messages.Add(new(ChatRole.Assistant, reply.Text));
+                await File.WriteAllTextAsync(Path.Combine(root.FullName, ".csweet", "outcome.json"), reply.Text);
+                return await ImplementationOutcomeReader.ReadAsync(root.FullName, deadline.Token);
+            }
+            async Task<SoftwareDevelopmentOutcome> VerifySubmissionAsync()
+            {
+                var candidate = await SubmitAsync();
+                var checkedReport = await history.VerifyAsync(candidate, shell, root.FullName, deadline.Token);
+                return await ReviewRegression.VerifyAsync(checkedReport, reviews, root.FullName, history, shell, deadline.Token);
+            }
+            SoftwareDevelopmentOutcome result;
+            try
+            {
+                result = await VerifySubmissionAsync();
+            }
+            catch (ImplementationOutcomeException error) when (!recovering)
+            {
+                messages.Add(new(ChatRole.User, error.CorrectionPrompt));
+                recovering = true;
+                result = await VerifySubmissionAsync();
+            }
+            if (!recovering && result.Validations.Any(v => !v.Succeeded))
+            {
+                messages.Add(new(ChatRole.User, AssignedDevelopmentService.ValidationRepairPrompt(result)));
+                result = await VerifySubmissionAsync();
+            }
+            var resolution = Assert.Single(result.FindingResolutions!);
+            Assert.Equal("fixed", resolution.Resolution);
+            Assert.Equal(command, resolution.RegressionCommand);
+            Assert.Equal(control, resolution.NegativeControlCommand);
+            Assert.Contains(marker, resolution.FailureDiagnostic);
+            Assert.All(result.Validations, v => Assert.True(v.Succeeded, v.DiagnosticExcerpt));
+        }
+        finally { root.Delete(true); }
+    }
+
     private static readonly string Sha = new('a', 40);
     private static WorkExecutionOutcomeV1 Outcome(string code = "rejected") => new(Guid.NewGuid(), Guid.NewGuid(),
         WorkExecutionDispositions.Completed, code, "Fix the proposed implementation", JsonSerializer.SerializeToElement(new
