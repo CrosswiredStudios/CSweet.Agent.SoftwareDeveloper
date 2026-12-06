@@ -340,8 +340,7 @@ internal sealed partial class AssignedDevelopmentService(
             var repaired = await SoftwareDeveloperHarness.RunImplementationAsync(harness, repairSession,
                 BuildAssignmentPrompt(operationId, item, assignmentRevision, technicalGuidance, dependencyPlans,
                     reviewFeedback, managerDirections, discussion.CurrentThread) +
-                "\nThe completion checks failed verification. Repair only the failed check or underlying defect; retain passing checks and all acceptance criteria. Do not expand the ticket into unrelated policy or fixture suites. " +
-                WorkspaceValidation.Guidance + "\n" + DevelopmentDiagnostics.FailedValidationSummary(failed),
+                ValidationRepairPrompt(failed),
                 workspacePath, token, ct => context.Platform.Git.UploadAsync(workspace, assignmentRevision, ct),
                 () => discussion.Pending is not null, shell, workflow, contextBudget: contextBudget, readOutcome: ReadReportAsync);
             if (discussion.Pending is { } waiting) throw new TicketResponseRequiredException(waiting);
@@ -457,6 +456,13 @@ internal sealed partial class AssignedDevelopmentService(
         return published;
     }
 
+    internal static string ValidationRepairPrompt(SoftwareDevelopmentOutcome failed) =>
+        "\nThe completion checks failed verification. Repair only the failed check or underlying defect; retain passing checks and all acceptance criteria. Do not expand the ticket into unrelated policy or fixture suites. " +
+        (failed.UnprovenFixes.Count == 0 ? "" :
+            "You changed the implementation for these fixed findings in this attempt: " + string.Join(", ", failed.UnprovenFixes) +
+            ". Keep their fixed disposition and prove each change with the intended failing assertion. If the fixture reached that assertion, correct the report using its stable literal. ") +
+        WorkspaceValidation.Guidance + "\n" + DevelopmentDiagnostics.FailedValidationSummary(failed, markdown: false);
+
     internal static string BuildAssignmentPrompt(
         Guid eventId,
         WorkItem item,
@@ -562,8 +568,11 @@ answered the same way, using its ID exactly as written:
 - For each reviewed finding supply regressionCommand, the executable focused assertion in validations.
   Exercise the reported input, target and consequence. Run that command before the behavioral fix and
   again on corrected code. For fixed findings include failureDiagnostic, the distinctive assertion
-  message observed on the broken behavior. If the original failure was not observed in this session,
-  supply negativeControlCommand: the same test command with arguments selecting a known-broken
+  text observed on the broken behavior. Choose a literal that identifies the specific assertion across
+  reruns. Exclude generated addresses, paths, timestamps, and request IDs. You may omit negativeControlCommand
+  only if that same regressionCommand failed on an earlier source revision in this session with this assertion.
+  A failure produced with fixture arguments requires negativeControlCommand, even if you already ran it.
+  Supply the same test command with arguments selecting a known-broken
   fixture or disabled behavior. That control must fail the named assertion on the submitted tree;
   append the fixture flag after every argument of the passing invocation, for example
   "node probe.mjs --self-test" and "node probe.mjs --self-test --broken-fixture". Keep its modifications isolated. A generic green build, missing dependency or progress log is insufficient.

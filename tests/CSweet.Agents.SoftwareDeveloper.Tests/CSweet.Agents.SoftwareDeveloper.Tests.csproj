@@ -14,6 +14,7 @@
   <ItemGroup>
     <Using Include="Xunit" />
     <None Update="Fixtures/prism-breakout-review-proof.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Fixtures/prism-break-shell-proof.json" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Fixtures/neon-cascade-six-string-outcome.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

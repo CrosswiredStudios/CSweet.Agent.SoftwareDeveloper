@@ -25,6 +25,7 @@ internal static class ReviewRegression
         var checks = candidate.Validations.ToList();
         var source = WorkspaceValidation.SourceFingerprint(root);
         var controls = new Dictionary<string, (int Code, string Output)>(StringComparer.Ordinal);
+        var unprovenFixes = new List<string>();
         foreach (var (review, i) in reviews.Select((review, i) => (review, i)))
         {
             if (!review.ReviewPerformed) continue;
@@ -73,14 +74,23 @@ internal static class ReviewRegression
                         if (run.TimedOut || WorkspaceValidation.SourceFingerprint(root) != source)
                         {
                             AddFailure(id, "The negative control timed out or modified the submitted files. Use an isolated fixture.");
-                            return candidate with { Validations = checks };
+                            return candidate with { Validations = checks, UnprovenFixes = unprovenFixes };
                         }
                         result = (run.ExitCode, run.Stderr + "\n" + run.Stdout);
                         controls.Add(control, result);
                     }
                     if (result.Code is <= 0 or >= 126 || !result.Output.Contains(message, StringComparison.Ordinal))
                     {
-                        AddFailure(id, "The negative control must fail with the named behavioral assertion. A green control or an unrelated exit is insufficient.");
+                        var reason = result.Code switch {
+                            0 => "The broken fixture passed.",
+                            < 0 or >= 126 => "The control did not exit with a behavioral failure.",
+                            _ => "The failure did not contain the submitted assertion."
+                        };
+                        var output = result.Output.Trim();
+                        checks.Add(new(control, false, result.Code, $"{id}: {reason} Use a distinctive, stable literal from the intended assertion. " +
+                            "Exclude per-run ports, paths, timestamps and IDs. If the wrong check fired, repair the fixture. " +
+                            "Observed control output: " + (output.Length == 0 ? "(empty)" : output[..Math.Min(1500, output.Length)])));
+                        unprovenFixes.Add(id);
                         continue;
                     }
                 }
@@ -94,7 +104,7 @@ internal static class ReviewRegression
             checks.Add(new("review proof format", false, -1, PairSummary(invalidPairs)));
             if (formatOnly) return candidate with { InvalidReviewPairs = invalidPairs, Validations = checks };
         }
-        return candidate with { Validations = checks };
+        return candidate with { Validations = checks, UnprovenFixes = unprovenFixes };
 
         void AddFailure(string id, string reason) => checks.Add(new("regression " + id, false, -1, reason));
     }
