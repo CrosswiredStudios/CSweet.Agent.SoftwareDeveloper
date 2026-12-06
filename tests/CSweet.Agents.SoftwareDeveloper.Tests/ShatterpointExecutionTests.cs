@@ -55,6 +55,12 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     public Task Prism_Breaker_resubmission_requires_the_reported_failure(string mode) => RunAssignedAsync(true, mode);
 
     [Theory, Trait("Category", "AgentHarness")]
+    [InlineData("review-current-only")]
+    [InlineData("review-current-omitted")]
+    [InlineData("review-current-first-omitted")]
+    public Task Three_review_rounds_publish_only_after_every_open_finding_is_proven(string mode) => RunAssignedAsync(true, mode);
+
+    [Theory, Trait("Category", "AgentHarness")]
     [InlineData("queue-cleared")]
     [InlineData("queue-still-busy")]
     public Task Prism_Breaker_queue_contention_resumes_or_returns_retryable_work(string mode) =>
@@ -311,6 +317,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     mode == "correct-finding-report" ? "Correct the player return value." : "An Enter delivered to the document body launches the ball." } }),
                 [new("commit", "Reviewed source", reviewed)], [])] };
         }
+        if (mode?.StartsWith("review-current-", StringComparison.Ordinal) == true)
+            assignment = assignment with { PriorOutcomes = ReviewHistoryFixture.ThreeRounds() };
         var states = new Dictionary<string, AgentOperatingStateResponse>();
         var savedFinalBatch = false;
         var saves = new List<(string Digest, string Metadata)>();
@@ -494,6 +502,13 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     Assert.Equal(command, pair.GetProperty("regressionCommand").GetString());
                     Assert.Equal(ReplacedControl, pair.GetProperty("negativeControlCommand").GetString());
                     Assert.Equal(saves.Last().Digest, outcome.Output.GetProperty("checkpoint").GetString());
+                }
+                else if (mode is "review-current-omitted" or "review-current-first-omitted")
+                {
+                    Assert.Empty(publications);
+                    Assert.Equal("blocked", outcome.OutcomeCode);
+                    Assert.Contains(mode == "review-current-omitted" ? "R3.2" : "R3.1", outcome.Summary);
+                    Assert.DoesNotContain("R1.1", outcome.Summary);
                 }
                 else if (mode is "review-volatile-uncorrected" or "review-volatile-relabeled" or "review-wrong-control")
                 {
@@ -694,7 +709,12 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
                 else action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
                     summary = "Restricted Enter to the canvas.", changedFiles = new[] { module }, validations = new[] { new { command } },
-                    findingResolutions = new[] { new { findingId = "R1.1", resolution = repair && mode == "review-volatile-relabeled" ? "already-resolved" : "fixed", evidence = "Checked body and canvas input.",
+                    findingResolutions = (mode switch {
+                        "review-current-only" => new[] { "R3.1", "R3.2" },
+                        "review-current-omitted" => ["R3.1"],
+                        "review-current-first-omitted" => ["R3.2"],
+                        _ => ["R1.1"]
+                    }).Select(id => new { findingId = id, resolution = repair && mode == "review-volatile-relabeled" ? "already-resolved" : "fixed", evidence = "Checked body and canvas input.",
                         regressionCommand = command, failureDiagnostic = VolatileProof(mode)
                             ? (repair && mode == "review-volatile-diagnostic" ? StableAssertion : ShellProof.GetProperty("failureDiagnostic").GetString())
                             : command == ProofCommand ? "ASSERTION_NOT_LIVE must be 3, found 1" : "body Enter emitted ball-launched",
@@ -703,9 +723,9 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                             "review-red-green" => null,
                             "review-replaced-argument" => ReplacedControl,
                             "review-repaired-pair" => command + " " + FixtureArgument,
-                            "review-control" => command + " --global-listener",
+                            "review-control" or "review-current-only" or "review-current-omitted" or "review-current-first-omitted" => command + " --global-listener",
                             _ => command + " --irrelevant"
-                        } } } }));
+                        } }) }));
             }
             else if (mode == "correct-finding-report")
             {

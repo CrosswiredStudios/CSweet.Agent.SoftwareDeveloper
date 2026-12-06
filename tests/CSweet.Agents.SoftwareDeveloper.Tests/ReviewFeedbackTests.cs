@@ -159,10 +159,12 @@ public sealed class ReviewFeedbackTests
                 "if (process.argv.includes('--broken')) { console.error('" + marker + " for run ' + process.pid); process.exit(1); }");
             var item = JsonSerializer.Deserialize<WorkItem>("{}")! with { Id = Guid.NewGuid(), Title = "Reject a receipt missing its total",
                 Development = new(Guid.NewGuid(), "node", ["A missing receipt total must be rejected."], []) };
-            ReviewFeedback[] reviews = [new(Guid.NewGuid(), Guid.NewGuid(), "rejected", Sha, "Receipt validation",
-                ["The missing total was accepted."])];
+            var earlier = ReviewHistoryFixture.Verdict('a', ["obsolete-receipt-format"], []);
+            var current = ReviewHistoryFixture.Verdict('b', ["missing-receipt-total"], ["obsolete-receipt-format"]);
+            var reviews = AssignedDevelopmentService.ReadReviewFeedback(Assignment(earlier, current));
             var prompt = AssignedDevelopmentService.BuildAssignmentPrompt(Guid.NewGuid(), item, 1, reviewFeedback: reviews);
-            var stale = new FindingResolution("R1.1", "fixed", "Verify the missing-total check.") {
+            Assert.DoesNotContain("obsolete-receipt-format", prompt);
+            var stale = new FindingResolution("R2.1", "fixed", "Verify the missing-total check.") {
                 RegressionCommand = command, NegativeControlCommand = control, FailureDiagnostic = marker + " for run 999999999"
             };
             var report = new SoftwareDevelopmentOutcome("Fixed receipt validation.", ["receipt.cjs"],
@@ -175,7 +177,7 @@ public sealed class ReviewFeedbackTests
             if (recovering)
             {
                 var rejected = await ReviewRegression.VerifyAsync(green, reviews, root.FullName, history, shell, deadline.Token);
-                Assert.Equal("R1.1", Assert.Single(rejected.UnprovenFixes));
+                Assert.Equal("R2.1", Assert.Single(rejected.UnprovenFixes));
                 details = "Retained .csweet/outcome.json: " + JsonSerializer.Serialize(report, JsonSerializerOptions.Web) +
                     AssignedDevelopmentService.ValidationRepairPrompt(rejected);
             }
@@ -214,6 +216,7 @@ public sealed class ReviewFeedbackTests
                 result = await VerifySubmissionAsync();
             }
             var resolution = Assert.Single(result.FindingResolutions!);
+            Assert.Equal("R2.1", resolution.FindingId);
             Assert.Equal("fixed", resolution.Resolution);
             Assert.Equal(command, resolution.RegressionCommand);
             Assert.Equal(control, resolution.NegativeControlCommand);
@@ -231,6 +234,25 @@ public sealed class ReviewFeedbackTests
     private static WorkExecutionAssignment Assignment(params WorkExecutionOutcomeV1[] outcomes) =>
         JsonSerializer.Deserialize<WorkExecutionAssignment>("{}")! with {
             Scope = "Task", SprintId = Guid.NewGuid(), SprintExecutionId = Guid.NewGuid(), PolicyRevisionId = Guid.NewGuid(), PriorOutcomes = outcomes };
+
+    [Fact, Trait("Category", "AgentHarness")]
+    public void A_partial_rereview_preserves_legacy_unmentioned_and_other_target_obligations()
+    {
+        var legacy = Outcome();
+        var first = ReviewHistoryFixture.Verdict('a', ["keep", "closed", "repeated"], []);
+        var otherTarget = ReviewHistoryFixture.Verdict('b', ["closed"], [], target: 'e');
+        var current = ReviewHistoryFixture.Verdict('c', ["repeated", "new"], ["closed"]);
+        var feedback = AssignedDevelopmentService.ReadReviewFeedback(Assignment(legacy, first, otherTarget, current));
+        Assert.Equal(new[] { "R1.1", "R2.1", "R3.1", "R4.1", "R4.2" },
+            AssignedDevelopmentService.ReviewFindingReferences(feedback).Select(f => f.Id));
+        var approved = ReviewHistoryFixture.Verdict('d', [], ["new"]);
+        var unbound = approved with { Evidence = [] };
+        Assert.Equal(5, AssignedDevelopmentService.ReviewFindingReferences(
+            AssignedDevelopmentService.ReadReviewFeedback(Assignment(legacy, first, otherTarget, current, unbound))).Count);
+        var final = AssignedDevelopmentService.ReadReviewFeedback(Assignment(legacy, first, otherTarget, current, approved));
+        Assert.Equal(new[] { "R1.1", "R2.1", "R3.1", "R4.1" },
+            AssignedDevelopmentService.ReviewFindingReferences(final).Select(f => f.Id));
+    }
 
     [Theory]
     [InlineData("rejected")]

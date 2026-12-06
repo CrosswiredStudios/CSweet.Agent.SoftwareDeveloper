@@ -29,9 +29,9 @@ internal static class ReviewRegression
         foreach (var (review, i) in reviews.Select((review, i) => (review, i)))
         {
             if (!review.ReviewPerformed) continue;
-            for (var j = 0; j < review.Findings.Count; j++)
+            foreach (var finding in review.ActiveFindings(i))
             {
-                var id = $"R{i + 1}.{j + 1}";
+                var id = finding.Id;
                 var matches = resolutions.Where(r => r.FindingId == id).ToArray();
                 if (matches.Length != 1)
                 {

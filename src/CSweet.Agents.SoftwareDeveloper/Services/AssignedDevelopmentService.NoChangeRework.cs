@@ -54,9 +54,7 @@ internal abstract record NoChangeReworkDecision
 internal sealed partial class AssignedDevelopmentService
 {
     internal static IReadOnlyList<ReviewFindingReference> ReviewFindingReferences(IReadOnlyList<ReviewFeedback> feedback) =>
-        feedback.SelectMany((review, reviewIndex) => review.Findings.Select((finding, findingIndex) =>
-            new ReviewFindingReference($"R{reviewIndex + 1}.{findingIndex + 1}", review.OutcomeCode,
-                review.SourceCommitSha, finding))).ToArray();
+        feedback.SelectMany((review, index) => review.ActiveFindings(index)).ToArray();
 
     /// <summary>
     /// Mirrors how a developer answers rework that needs no code change: resubmit the same build with
