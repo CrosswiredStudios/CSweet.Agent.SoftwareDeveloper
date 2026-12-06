@@ -506,9 +506,8 @@ internal sealed partial class AssignedDevelopmentService(
                     review.OutcomeCode,
                     review.SourceCommitSha,
                     review.Summary,
-                    findings = review.Findings.Select((text, findingIndex) =>
-                        new { id = $"R{reviewIndex + 1}.{findingIndex + 1}", text }).ToArray()
-                }).ToArray()
+                    findings = review.ActiveFindings(reviewIndex).Select(f => new { id = f.Id, text = f.Text }).ToArray()
+                }).Where(review => review.findings.Length > 0).ToArray()
             },
             new JsonSerializerOptions(JsonSerializerDefaults.Web));
         return $$"""

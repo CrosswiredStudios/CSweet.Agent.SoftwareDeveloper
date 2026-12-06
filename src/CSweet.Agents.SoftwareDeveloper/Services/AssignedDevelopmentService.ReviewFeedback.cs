@@ -10,11 +10,18 @@ internal sealed partial class AssignedDevelopmentService
     {
         var outcomes = (assignment.PriorOutcomes ?? []).Where(x =>
             x.Disposition == WorkExecutionDispositions.Completed &&
-            x.OutcomeCode is "rejected" or "changes_requested" or "failed").ToArray();
-        if (outcomes.Length > 16) throw new OperationalDevelopmentException("Too many prior reviews in the assignment.");
+            x.OutcomeCode is "rejected" or "changes_requested" or "failed" or "approved").ToArray();
+        if (outcomes.Count(x => x.OutcomeCode != "approved") > 16)
+            throw new OperationalDevelopmentException("Too many prior reviews in the assignment.");
         var result = new List<ReviewFeedback>();
+        var ledger = new ReviewFindingLedger();
         foreach (var outcome in outcomes)
         {
+            if (outcome.OutcomeCode == "approved")
+            {
+                ledger.Apply(outcome, null);
+                continue;
+            }
             ReviewFeedbackPayload? payload;
             try { payload = outcome.Output.Deserialize<ReviewFeedbackPayload>(new JsonSerializerOptions(JsonSerializerDefaults.Web)); }
             catch (Exception error) when (error is JsonException or InvalidOperationException)
@@ -31,8 +38,10 @@ internal sealed partial class AssignedDevelopmentService
                 string.IsNullOrWhiteSpace(outcome.Summary) || findings is not { Count: > 0 and <= 64 } ||
                 findings.Any(x => string.IsNullOrWhiteSpace(x) || x.Length > 16000))
                 throw new OperationalDevelopmentException("Prior review findings require matching exact-commit evidence and a bounded rationale.");
-            result.Add(new(outcome.StageExecutionId, outcome.AttemptId, outcome.OutcomeCode, commit, outcome.Summary, findings,
-                payload?.ReviewPerformed != false));
+            var review = new ReviewFeedback(outcome.StageExecutionId, outcome.AttemptId, outcome.OutcomeCode, commit, outcome.Summary,
+                findings, payload?.ReviewPerformed != false);
+            result.Add(review);
+            if (review.ReviewPerformed) ledger.Apply(outcome, review);
         }
         if (Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(result)) > 131072)
             throw new OperationalDevelopmentException("Prior review findings exceed the assignment context limit.");
@@ -43,4 +52,11 @@ internal sealed partial class AssignedDevelopmentService
 }
 
 internal sealed record ReviewFeedback(Guid StageExecutionId, Guid AttemptId, string OutcomeCode,
-    string SourceCommitSha, string Summary, IReadOnlyList<string> Findings, bool ReviewPerformed = true);
+    string SourceCommitSha, string Summary, IReadOnlyList<string> Findings, bool ReviewPerformed = true)
+{
+    internal HashSet<int> Superseded { get; } = [];
+
+    internal IEnumerable<ReviewFindingReference> ActiveFindings(int reviewIndex) =>
+        Findings.Select((text, index) => (text, index)).Where(x => !Superseded.Contains(x.index))
+            .Select(x => new ReviewFindingReference($"R{reviewIndex + 1}.{x.index + 1}", OutcomeCode, SourceCommitSha, x.text));
+}
