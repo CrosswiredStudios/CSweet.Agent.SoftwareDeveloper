@@ -72,9 +72,13 @@ internal static class BrowserScenarioCheck
             await PrepareAsync(root, token); // Restore the trusted runner if project content changed it.
             var result = await progress.RunShellCoreAsync(shell, command, token);
             var output = result.Output;
+            string? observations = null;
             if (result.Output.Contains("\"capture\":\"test-results/browser-scenarios/capture.json\"", StringComparison.Ordinal))
-                output += ReadObservations(root, workflow);
-            lastResult = new(command, result.Succeeded, result.ExitCode, result.Succeeded ? null : output);
+            {
+                observations = ReadObservations(root, workflow, result.Succeeded);
+                output += observations;
+            }
+            lastResult = new(command, result.Succeeded, result.ExitCode, result.Succeeded ? observations?.Trim() : output);
             if (result.Succeeded && !diagnosticOnly)
             {
                 // The run regenerates the records' measured sections; that is its output, not a later edit. Bind its receipt
@@ -103,7 +107,7 @@ internal static class BrowserScenarioCheck
             "ticket delivers in observationRecords; the run regenerates their measured section. Returns the failed checks; fix the " +
             "game or a wrong expectation and run again after your last source edit. QA repeats the same run on the same build.");
 
-        private static string ReadObservations(string root, DevelopmentWorkflow? workflow)
+        private static string ReadObservations(string root, DevelopmentWorkflow? workflow, bool succeeded)
         {
             var path = root;
             foreach (var component in new[] { "test-results", "browser-scenarios", "capture.json" })
@@ -115,6 +119,7 @@ internal static class BrowserScenarioCheck
             using var capture = JsonDocument.Parse(File.ReadAllBytes(path));
             var evaluation = capture.RootElement.GetProperty("evaluation");
             var details = new List<string>();
+            var count = 0;
             foreach (var scenario in evaluation.GetProperty("scenarios").EnumerateArray())
             {
                 var events = scenario.GetProperty("events");
@@ -122,16 +127,20 @@ internal static class BrowserScenarioCheck
                 {
                     var name = $"{scenario.GetProperty("id").GetString()}/{check.GetProperty("name").GetString()}";
                     var passed = check.GetProperty("passed").GetBoolean();
+                    count++;
                     var difference = passed ? "" : $"expected {check.GetProperty("expected")}, observed {check.GetProperty("observed")}";
                     workflow?.ObserveCheck(name, passed, difference[..Math.Min(240, difference.Length)]);
-                    if (passed || details.Count >= 4) continue;
+                    if (details.Count >= 4 || passed != succeeded) continue;
                     var cited = check.GetProperty("evidence").EnumerateArray().Select(index => index.GetInt32())
                         .Where(i => i >= 0 && i < events.GetArrayLength()).Take(3).Select(i => $"{i}={events[i]}");
-                    var detail = $"{name}: {difference}. Cited emitted events: [{string.Join(", ", cited)}]";
+                    var detail = passed
+                        ? $"{name}: {check.GetProperty("comparison")} expected {check.GetProperty("expected")}, observed {check.GetProperty("observed")}. Cited emitted events: [{string.Join(", ", cited)}]"
+                        : $"{name}: {difference}. Cited emitted events: [{string.Join(", ", cited)}]";
                     details.Add(detail[..Math.Min(700, detail.Length)]);
                 }
             }
-            return details.Count > 0 ? "\n" + string.Join("\n", details) : "";
+            var heading = succeeded ? $"\nChromium scenario run passed {count} checks. Showing {details.Count}." : "";
+            return heading + (details.Count > 0 ? "\n" + string.Join("\n", details) : "");
         }
 
         /// <summary>
@@ -142,9 +151,11 @@ internal static class BrowserScenarioCheck
         {
             var validations = outcome.Validations.Where(x => !System.Text.RegularExpressions.Regex.IsMatch(
                 x.Command.TrimStart(), @"^run_browser_scenarios(?:\s|\(|$)")).ToList();
-            if (Passed && !validations.Any(x => x.Command == successfulCommand))
-                validations.Add(new(successfulCommand!, true, 0,
-                    "Shared browser scenario run on current source: every check passed, judged from emitted events; independent QA repeats it."));
+            if (Passed && lastResult is not null && !validations.Any(x => x.Command == successfulCommand && !x.Succeeded))
+            {
+                validations.RemoveAll(x => x.Command == successfulCommand);
+                validations.Add(lastResult);
+            }
             if (required && !Passed) validations.Add(new("run_browser_scenarios", false, -1,
                 "No passing current-source browser scenario run. This ticket declares browser interaction: implement the browser scenario " +
                 "contract, build, call run_browser_scenarios with every observation record, and fix what it reports; a smoke check, unit " +

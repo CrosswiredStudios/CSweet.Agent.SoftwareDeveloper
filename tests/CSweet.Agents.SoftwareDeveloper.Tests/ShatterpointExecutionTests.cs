@@ -70,6 +70,10 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     public Task Long_publication_evidence_reaches_review_with_a_bounded_ticket_comment() =>
         RunAssignedAsync(true, "long-evidence");
 
+    [Fact, Trait("Category", "AgentHarness")]
+    public Task Failed_clean_build_in_the_planned_pre_review_withholds_publication() =>
+        RunAssignedAsync(true, "pre-review-required");
+
     [Theory, Trait("Category", "AgentHarness")]
     [InlineData("orphan-publication")]
     [InlineData("correct-finding-report")]
@@ -280,6 +284,12 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             fixture.Clear();
             foreach (var file in invoice.BaseFiles) fixture[file.Key] = file.Value;
         }
+        if (mode == "pre-review-required")
+        {
+            fixture["package.json"] = """{"name":"prism-break","version":"1.0.0","scripts":{"build":"node fail.cjs"}}""";
+            fixture["package-lock.json"] = """{"name":"prism-break","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"prism-break","version":"1.0.0"}}}""";
+            fixture["fail.cjs"] = "console.error('independent clean build failed'); process.exit(1)";
+        }
         using (var zip = new ZipArchive(source, ZipArchiveMode.Create, true))
             foreach (var (file, content) in fixture)
             {
@@ -300,6 +310,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             { Verifications = [new("browser-smoke") { RequireCanvas = true }] } };
         if (mode == "submit-omitted") item = item with { Planning = item.Planning! with {
             Requirements = ["Verification: `pnpm run build` exits 0. `pnpm run test:ball-launch` exits 0 only when both input cases pass."] } };
+        if (mode == "pre-review-required") item = item with { Planning = new WorkItemPlanningSpecification(
+            ["Verify scripts/verify-scenario-harness.mjs rejects a non-deterministic seed, ignored reset or fetched external assets."], ["The verifier detects every fault."]) };
         var assignment = Empty<WorkExecutionAssignment>() with
         {
             Scope = "Task", SprintId = Guid.NewGuid(), SprintExecutionId = Guid.NewGuid(), PolicyRevisionId = Guid.NewGuid(),
@@ -399,6 +411,15 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             try { result = await host.ExecuteCapabilityAsync(WorkManagementCapabilityNames.ExecutionRun, assignment); }
             finally { output.WriteLine(model.LastCheck); }
             report?.Invoke(result);
+            if (mode == "pre-review-required")
+            {
+                Assert.Empty(publications);
+                Assert.True(result.Succeeded, result.Error);
+                var blocked = result.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
+                Assert.Equal(WorkExecutionDispositions.Blocked, blocked.Disposition);
+                Assert.Contains("pre-review-scenario.mjs", blocked.Summary);
+                return;
+            }
             if (invoice is not null)
             {
                 invoice.Finish(item, result, publications.Count);
@@ -526,7 +547,13 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 else
                 {
                     Assert.Equal("code-published", outcome.OutcomeCode);
-                    Assert.Contains(command == ProofCommand ? "ASSERTION_NOT_LIVE must be 3, found 1" : "body Enter emitted ball-launched", Assert.Single(Assert.Single(publications).Validations!).DiagnosticExcerpt);
+                    var receipt = Assert.Single(Assert.Single(publications).Validations!);
+                    Assert.Contains(command == ProofCommand ? "ASSERTION_NOT_LIVE must be 3, found 1" : "body Enter emitted ball-launched", receipt.DiagnosticExcerpt);
+                    if (mode == "review-control")
+                    {
+                        Assert.Contains($"Negative control [{command} --global-listener] exited 1", receipt.DiagnosticExcerpt);
+                        Assert.Contains($"Passing regression [{command}] exited 0", receipt.DiagnosticExcerpt);
+                    }
                 }
                 return;
             }
@@ -583,8 +610,12 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     }
                 }
                 var validations = Assert.Single(publications).Validations!;
-                Assert.Contains(validations, v => v.Command.Contains("browser-scenarios.cjs") && v.Succeeded);
-                Assert.Contains(validations, v => v.Command.Contains("browser-smoke.cjs") && v.Succeeded);
+                var scenario = Assert.Single(validations, v => v.Command.Contains("browser-scenarios.cjs") && v.Succeeded);
+                Assert.Contains("retry/key: equals expected r, observed r", scenario.DiagnosticExcerpt);
+                Assert.Contains("Cited emitted events: [0=", scenario.DiagnosticExcerpt);
+                var smoke = Assert.Single(validations, v => v.Command.Contains("browser-smoke.cjs") && v.Succeeded);
+                Assert.Contains("ready=complete", smoke.DiagnosticExcerpt);
+                Assert.Matches("errors=0 screenshotSha256=[0-9a-f]{64}", smoke.DiagnosticExcerpt);
                 return;
             }
             var validation = Assert.Single(Assert.Single(publications).Validations!);
@@ -695,6 +726,13 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     new { requirement = "Inspect modules", verification = "Inspect project metadata" },
                     new { requirement = "Connect scene to player", verification = command },
                     new { requirement = "Deliver checked module", verification = "Verify saved receipt" } } });
+            else if (mode == "pre-review-required")
+            {
+                if (calls >= 4 && calls % 2 == 0) { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
+                action = calls == 2 ? Write(module, "def create_player(): return 1\n")
+                    : Write(".csweet/outcome.json", JsonSerializer.Serialize(new { summary = "Verified player",
+                        changedFiles = new[] { module }, validations = new[] { new { command, succeeded = true, exitCode = 0 } } }));
+            }
             else if (mode?.StartsWith("review-", StringComparison.Ordinal) == true)
             {
                 var repair = VolatileProof(mode) && messages.Any(m => m.Role == ChatRole.User &&
