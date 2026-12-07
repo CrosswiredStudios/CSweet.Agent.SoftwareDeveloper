@@ -105,7 +105,10 @@ internal static class BrowserSmokeCheck
             await PrepareAsync(root, token); // Restore trusted helper if project content changed it.
             var source = WorkspaceValidation.SourceFingerprint(root);
             var result = await progress.RunShellCoreAsync(shell, command, token);
-            lastResult = new(command, result.Succeeded, result.ExitCode, result.Succeeded ? null : result.Output);
+            const string marker = "Chromium load observation: ";
+            var start = result.Output.LastIndexOf(marker, StringComparison.Ordinal);
+            var observation = start < 0 ? null : result.Output[start..].Split(['\r', '\n'], 2)[0];
+            lastResult = new(command, result.Succeeded, result.ExitCode, result.Succeeded ? observation : result.Output);
             if (result.Succeeded && source == WorkspaceValidation.SourceFingerprint(root))
             { successfulSource = source; successfulInputs = progress.Validations.InputRevision; successfulCommand = command; }
             await WorkspaceCheckpoint.SaveAsync(checkpoint, token);
@@ -133,8 +136,11 @@ internal static class BrowserSmokeCheck
             // current-source receipt; retain every unrelated validation and its failure.
             var validations = outcome.Validations.Where(x => !System.Text.RegularExpressions.Regex.IsMatch(
                 x.Command.TrimStart(), @"^check_browser_build(?:\s|\(|$)")).ToList();
-            if (Passed && !validations.Any(x => x.Command == successfulCommand))
-                validations.Add(new(successfulCommand!, true, 0, "Observed current-source Chromium loading and surface check; independent QA remains required."));
+            if (Passed && lastResult is not null && !validations.Any(x => x.Command == successfulCommand && !x.Succeeded))
+            {
+                validations.RemoveAll(x => x.Command == successfulCommand);
+                validations.Add(lastResult);
+            }
             if (required && !Passed) validations.Add(new(missing, false, -1,
                 "No current-source real-browser receipt. Call check_browser_build for the static output, fix observed errors, and retain its actual result; static checks do not replace browser evidence."));
             return outcome with { Validations = validations };
@@ -218,7 +224,9 @@ internal static class BrowserSmokeCheck
             const passed=surface.ready==='complete'&&(requireCanvas?surface.canvas:surface.canvas||surface.body)&&errors.length===0;
             const report={passed,browser:'Chromium',viewport:{width:1280,height:720},surface,errors:[...new Set(errors)].slice(0,20),screenshot:'test-results/browser-smoke/screenshot.png',screenshotSha256:createHash('sha256').update(screenshot).digest('hex'),limitation:'Loading/surface evidence only; visual inspection and gameplay remain separate.'};
             await fs.writeFile(path.join(output,'report.json'),JSON.stringify(report,null,2));
-            console.log(JSON.stringify(report));process.exitCode=passed?0:1;
+            console.log(JSON.stringify(report));
+            console.log(`Chromium load observation: viewport=1280x720 ready=${surface.ready} visibleCanvas=${surface.canvas} bodyText=${surface.body} errors=${errors.length} screenshotSha256=${report.screenshotSha256}`);
+            process.exitCode=passed?0:1;
           } finally {
             for(const wait of pending.values()){clearTimeout(wait.timer);wait.reject(Error('Browser check closed'));}
             socket?.close(); browser?.kill(); if (server.listening) await new Promise(resolve=>server.close(resolve));

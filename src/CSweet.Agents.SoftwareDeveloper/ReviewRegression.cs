@@ -55,6 +55,7 @@ internal static class ReviewRegression
                     AddFailure(id, "Supply failureDiagnostic from the failing behavioral assertion.");
                     continue;
                 }
+                var proof = "Earlier run of the regression observed the failing assertion";
                 if (!history.ObservedFailure(command, source, message))
                 {
                     var control = answer.NegativeControlCommand?.Trim();
@@ -93,9 +94,10 @@ internal static class ReviewRegression
                         unprovenFixes.Add(id);
                         continue;
                     }
+                    proof = $"Negative control [{control}] exited {result.Code} with the assertion";
                 }
                 var check = checks[index];
-                checks[index] = check with { DiagnosticExcerpt = (check.DiagnosticExcerpt + $"\n{id}: observed failing assertion '{message}' and passing {command}.").Trim() };
+                checks[index] = check with { DiagnosticExcerpt = (check.DiagnosticExcerpt + $"\n{id}: {proof} '{message}'. Passing regression [{command}] exited 0.").Trim() };
             }
         }
         if (invalidPairs.Count > 0)

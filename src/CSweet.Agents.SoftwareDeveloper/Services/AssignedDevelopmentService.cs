@@ -275,6 +275,8 @@ internal sealed partial class AssignedDevelopmentService(
                 resumeSummary: progress.Validations.Summary(workspacePath)), BrowserSmokeCheck.Required(item) ? browser : null, workflow);
         harnessOptions.ChatOptions.Tools.Add(scenarios.Tool());
         if (BrowserScenarioCheck.Required(item)) workflow.FirstBrowserCheck = scenarios.TryFirstBuildAsync;
+        var needsVerifierChallenge = await ScenarioVerifierPreReview.AppliesAsync(item, workspacePath, cancellationToken);
+        string? verifiedCheckpoint = null;
         var actions = await ActionVerification.OpenAsync(workspacePath, cancellationToken);
         if (actions is not null) harnessOptions.ChatOptions.Tools.Add(actions);
         AIAgent harness = progress.Attach(workflow.CreateHarness(chatClient, discussion.Attach(
@@ -348,13 +350,20 @@ internal sealed partial class AssignedDevelopmentService(
             return repaired;
         }, cancellationToken, async (candidate, token) =>
         {
+            candidate = candidate with { Validations = candidate.Validations.Where(x => x.Command.Trim() != ScenarioVerifierPreReview.Command).ToArray() };
             var checkedCandidate = await submission.VerifyAsync(candidate, token);
-            if (reviewFeedback.Count == 0 || checkedCandidate.Validations.Any(x => !x.Succeeded)) return checkedCandidate;
-            return await ReviewRegression.VerifyAsync(checkedCandidate, reviewFeedback, workspacePath, progress.Validations, shell, token);
+            if (reviewFeedback.Count > 0 && checkedCandidate.Validations.All(x => x.Succeeded))
+                checkedCandidate = await ReviewRegression.VerifyAsync(checkedCandidate, reviewFeedback, workspacePath, progress.Validations, shell, token);
+            if (!needsVerifierChallenge || checkedCandidate.Validations.Any(x => !x.Succeeded)) return checkedCandidate;
+            verifiedCheckpoint = (await context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, token)).Digest;
+            return await ScenarioVerifierPreReview.RunAsync(checkedCandidate, workspacePath, shell, verifiedCheckpoint, token);
         });
         var resumeSummary = progress.Validations.Summary(workspacePath);
         var finalCheckpoint = await context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, cancellationToken,
             resumeSummary: resumeSummary);
+        if (verifiedCheckpoint is not null && verifiedCheckpoint != finalCheckpoint.Digest)
+            outcome = outcome with { Validations = [.. outcome.Validations, new(ScenarioVerifierPreReview.Command, false, -1,
+                "The final checkpoint differs from the pre-reviewed candidate. Verify the new source before publication.")] };
         if (outcome.Validations.Count == 0 ||
             outcome.Validations.Any(x => !x.Succeeded || x.ExitCode != 0))
         {

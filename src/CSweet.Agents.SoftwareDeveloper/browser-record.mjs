@@ -50,7 +50,7 @@ export async function readBrowserRecord(pageUrl, elementId, timeoutMs = 45000) {
 }
 
 // Each case owns its page, focus and event history. The caller supplies the actual assertions.
-export async function withBrowserPage(pageUrl, run, timeoutMs = 45000, action = 'running browser assertions') {
+export async function withBrowserPage(pageUrl, run, timeoutMs = 45000, action = 'running browser assertions', launchArgs = []) {
   const executable = process.env.CHROMIUM_PATH || process.env.CHROME_BIN;
   if (!executable) throw new Error('Set CHROMIUM_PATH to the installed Chromium executable.');
   const profile = await mkdtemp(join(tmpdir(), 'csweet-record-'));
@@ -61,7 +61,7 @@ export async function withBrowserPage(pageUrl, run, timeoutMs = 45000, action = 
   const browser = spawn(executable, ['--headless', '--no-first-run', '--remote-debugging-port=0',
     '--disable-dev-shm-usage', '--disable-background-timer-throttling',
     ...(process.platform === 'linux' && process.getuid?.() === 0 ? ['--no-sandbox'] : []),
-    '--user-data-dir=' + profile, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    ...launchArgs, '--user-data-dir=' + profile, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
   const closed = new Promise(resolve => browser.once('close', resolve));
   browser.once('error', error => controller.abort(error));
   let stderr = '';

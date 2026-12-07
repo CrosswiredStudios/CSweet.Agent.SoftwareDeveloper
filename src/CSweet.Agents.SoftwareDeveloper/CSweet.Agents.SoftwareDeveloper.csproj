@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <Version>2.6.16</Version>
+    <Version>2.6.17</Version>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
   <ItemGroup>
@@ -18,6 +18,7 @@
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="browser-record.mjs" LogicalName="browser-record.mjs" />
+    <EmbeddedResource Include="pre-review-scenario.mjs" LogicalName="pre-review-scenario.mjs" />
     <EmbeddedResource Include="verify-action-checks.mjs" LogicalName="verify-action-checks.mjs" />
     <None Include="..\..\README.md" Pack="true" PackagePath="\" />
     <Content Include="..\..\csweet-plugin.json"
