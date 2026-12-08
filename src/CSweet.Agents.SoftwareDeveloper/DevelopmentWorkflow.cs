@@ -44,6 +44,7 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
     private readonly HashSet<string> _inspections = new(StringComparer.Ordinal);
     private readonly Queue<string> _recentReads = new();
     private readonly Dictionary<string, int> _edits = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _staleLineRetries = new(StringComparer.Ordinal);
     private int _operations, _stalledReviews, _newEvidence, _newContext;
     private string? _lastReview;
     private int _reviewWindows;
@@ -159,6 +160,23 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
             object? result;
             try { result = await next(invocation, token); }
             catch (Exception error) when (name == "file_access_replace_lines" &&
+                System.Text.RegularExpressions.Regex.Match(error.GetBaseException().Message,
+                    @"^line_number (\d+) does not match the expected text\. Re-read the file to get current line numbers\.$") is { Success: true } mismatch &&
+                int.TryParse(mismatch.Groups[1].Value, out var staleLine) &&
+                invocation.Arguments.TryGetValue("fileName", out var fileArgument) && fileArgument?.ToString() is { Length: > 0 } staleFile)
+            {
+                if (_staleLineRetries.GetValueOrDefault(staleFile) >= 2)
+                    throw new OperationalDevelopmentException($"Developer rework needs attention: guarded edits to {staleFile} still disagree with its source at line {staleLine} after two recovery attempts. Resume from the current checkpoint and inspect the target before editing.");
+                _staleLineRetries[staleFile] = _staleLineRetries.GetValueOrDefault(staleFile) + 1;
+                var source = await new Utf8WorkspaceFileStore(root).ReadAsync(staleFile, token);
+                var lines = source?.ReplaceLineEndings("\n").Split('\n') ?? [];
+                var first = Math.Max(0, staleLine - 3);
+                var excerpt = lines.Skip(first).Take(5).Select((line, offset) =>
+                    $"{first + offset + 1}: " + (line.Length <= 240 ? line : line[..240] + "… [read full line before editing]"));
+                return $"Guarded edit failed in {staleFile}. Current numbered source:\n" + string.Join("\n", excerpt) +
+                    "\nLocate the intended code, use its current line and expected_line for the corrected edit, then rerun the relevant check.";
+            }
+            catch (Exception error) when (name == "file_access_replace_lines" &&
                 System.Text.RegularExpressions.Regex.IsMatch(error.GetBaseException().Message,
                     @"^line_number -?\d+ is out of range \(file has \d+ lines\)\.?$"))
             {
@@ -183,6 +201,7 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
                     invocation.Arguments.TryGetValue("fileName", out var path) && path?.ToString() is { Length: > 0 } file)
                 {
                     _edits[file] = _edits.GetValueOrDefault(file) + 1;
+                    _staleLineRetries.Remove(file);
                     if (!_checkedAfterEdit && Plan is not null && VerifyPlannedSteps is { } verify &&
                         !file.Replace('\\', '/').StartsWith(".csweet/", StringComparison.Ordinal) &&
                         Path.GetFileName(file) != "package.json" &&

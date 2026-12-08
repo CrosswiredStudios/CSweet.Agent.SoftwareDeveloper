@@ -276,6 +276,7 @@ internal sealed partial class AssignedDevelopmentService(
         harnessOptions.ChatOptions.Tools.Add(scenarios.Tool());
         if (BrowserScenarioCheck.Required(item)) workflow.FirstBrowserCheck = scenarios.TryFirstBuildAsync;
         var needsVerifierChallenge = await ScenarioVerifierPreReview.AppliesAsync(item, workspacePath, cancellationToken);
+        var namedScenarios = ScenarioVerifierPreReview.NamedScenarios(item);
         string? verifiedCheckpoint = null;
         var actions = await ActionVerification.OpenAsync(workspacePath, cancellationToken);
         if (actions is not null) harnessOptions.ChatOptions.Tools.Add(actions);
@@ -354,9 +355,9 @@ internal sealed partial class AssignedDevelopmentService(
             var checkedCandidate = await submission.VerifyAsync(candidate, token);
             if (reviewFeedback.Count > 0 && checkedCandidate.Validations.All(x => x.Succeeded))
                 checkedCandidate = await ReviewRegression.VerifyAsync(checkedCandidate, reviewFeedback, workspacePath, progress.Validations, shell, token);
-            if (!needsVerifierChallenge || checkedCandidate.Validations.Any(x => !x.Succeeded)) return checkedCandidate;
+            if ((!needsVerifierChallenge && namedScenarios.Length == 0) || checkedCandidate.Validations.Any(x => !x.Succeeded)) return checkedCandidate;
             verifiedCheckpoint = (await context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, token)).Digest;
-            return await ScenarioVerifierPreReview.RunAsync(checkedCandidate, workspacePath, shell, verifiedCheckpoint, token);
+            return await ScenarioVerifierPreReview.RunAsync(checkedCandidate, workspacePath, shell, verifiedCheckpoint, token, namedScenarios, needsVerifierChallenge);
         });
         var resumeSummary = progress.Validations.Summary(workspacePath);
         var finalCheckpoint = await context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, cancellationToken,
