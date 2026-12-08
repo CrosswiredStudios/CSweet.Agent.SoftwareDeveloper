@@ -11,6 +11,32 @@ public sealed class DevelopmentWorkflowTests
     private static readonly ExecutionStep[] Steps = [new("Reuse pinned dependency", "Check pin"),
         new("Implement fixed playfield", "Required Chromium runtime check"), new("Publish verified source", "Executed receipts")];
 
+    [Fact]
+    public async Task New_source_check_earns_progress_after_a_full_historical_observation_list()
+    {
+        using var workspace = new TemporaryWorkspace();
+        var source = WorkspaceValidation.SourceFingerprint(workspace.Root);
+        var stored = new ExecutionPlan(Steps, 0, "Verify edited module", source, null)
+        {
+            Budget = new ExecutionBudget { Turns = 4, ObservationSource = source, Observations =
+                Enumerable.Range(0, 256).Select(i => "passed:historical-" + i).ToArray() }
+        };
+        var workflow = new DevelopmentWorkflow(workspace.Root, stored);
+        await workflow.BeginTurnAsync(default);
+        workflow.ObserveCheck("module check", true, "");
+        Assert.Equal(5, workflow.Budget.LastImprovementTurn);
+        await workflow.BeginTurnAsync(default);
+        workflow.ObserveCheck("module check", true, "");
+        Assert.Equal(5, workflow.Budget.LastImprovementTurn);
+        await File.WriteAllTextAsync(Path.Combine(workspace.Root, "module.txt"), "repaired");
+        workflow.ObserveCheck("module check", true, "");
+        Assert.Equal(6, workflow.Budget.LastImprovementTurn);
+        Assert.DoesNotContain("historical-", workflow.ResumeContext);
+        Assert.Single(workflow.Budget.Observations);
+        await workflow.BeginTurnAsync(default);
+        Assert.True(workflow.Budget.Extended);
+    }
+
     [Theory]
     [InlineData("chrome-headless-shell-linux64/chrome-headless-shell")]
     [InlineData("chrome-linux/headless_shell")]

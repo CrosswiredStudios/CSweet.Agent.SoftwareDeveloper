@@ -111,11 +111,14 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
         return bounded.AsHarnessAgent(options);
     }
 
+    internal Func<CSweet.Agent.SDK.WorkspaceResumeSummary>? CurrentReceipts { get; set; }
+
     internal string ResumeContext => JsonSerializer.Serialize(new
     {
-        plan = Plan,
+        plan = Plan is null ? null : new { Plan.Steps, Plan.CurrentStep, Plan.NextAction, Plan.Blocker },
+        currentChecks = CurrentReceipts?.Invoke(),
         progress = _lastReview,
-        lastVerified = Budget.LastVerified,
+        lastHistoricalCheck = Budget.LastVerified,
         outstandingFailure = Budget.LastFailureResolved ? null : Budget.LastFailure,
         recentReads = _recentReads.ToArray(),
         instruction = "Retained plan is context only. Inspect retained files, recheck previously unavailable infrastructure once, and resume unfinished work. Revalidate current source before publication."

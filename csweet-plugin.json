@@ -11,7 +11,7 @@
   },
   "id": "com.csweet.software-developer",
   "name": "Daniel Kim",
-  "version": "2.6.18",
+  "version": "2.6.19",
   "publisher": {
     "id": "com.csweet",
     "name": "C-Sweet"
@@ -1195,6 +1195,18 @@
       "name": "platform.agent-operating-state.write.v1",
       "scope": "organization",
       "purpose": "Persist short execution plans and infrastructure handoffs for assigned and personal tickets, and retain direct software requests.",
+      "modelVisible": false
+    },
+    {
+      "name": "platform.memory.query.v1",
+      "scope": "organization",
+      "purpose": "Recall the employee's applicable verification procedure on an assigned ticket.",
+      "modelVisible": false
+    },
+    {
+      "name": "platform.memory.write.v1",
+      "scope": "organization",
+      "purpose": "Record an employee lesson from a measured verifier challenge.",
       "modelVisible": false
     },
     {
