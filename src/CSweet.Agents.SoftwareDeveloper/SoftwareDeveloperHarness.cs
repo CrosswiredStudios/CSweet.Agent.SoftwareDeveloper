@@ -40,6 +40,8 @@ internal static class SoftwareDeveloperHarness
         {
             if (workflow is not null)
             {
+                if (turn > 0 && reportCorrectionTurn != turn)
+                    prompt += "\nCurrent checkpoint. Reuse passing receipts for unchanged source. Address the first missing or failing required check, then write the outcome for independent validation.\n" + workflow.ResumeContext;
                 await workflow.BeginTurnAsync(cancellationToken, reportCorrection: turn == reportCorrectionTurn);
                 if (workflow.Budget.Extended)
                     prompt += "\nVerified progress earned a bounded continuation. Finish the remaining criterion and report the executed result.";

@@ -75,7 +75,9 @@ internal static class BrowserScenarioCheck
             string? observations = null;
             if (result.Output.Contains("\"capture\":\"test-results/browser-scenarios/capture.json\"", StringComparison.Ordinal))
             {
-                observations = ReadObservations(root, workflow, result.Succeeded);
+                observations = ReadObservations(root, result.Succeeded);
+                // The capture carries individual assertions. Track the suite's executed command once.
+                workflow?.ObserveCheck(command, result.Succeeded, result.Succeeded ? "" : observations.Trim());
                 output += observations;
             }
             lastResult = new(command, result.Succeeded, result.ExitCode, result.Succeeded ? observations?.Trim() : output);
@@ -107,7 +109,7 @@ internal static class BrowserScenarioCheck
             "ticket delivers in observationRecords; the run regenerates their measured section. Returns the failed checks; fix the " +
             "game or a wrong expectation and run again after your last source edit. QA repeats the same run on the same build.");
 
-        private static string ReadObservations(string root, DevelopmentWorkflow? workflow, bool succeeded)
+        private static string ReadObservations(string root, bool succeeded)
         {
             var path = root;
             foreach (var component in new[] { "test-results", "browser-scenarios", "capture.json" })
@@ -129,7 +131,6 @@ internal static class BrowserScenarioCheck
                     var passed = check.GetProperty("passed").GetBoolean();
                     count++;
                     var difference = passed ? "" : $"expected {check.GetProperty("expected")}, observed {check.GetProperty("observed")}";
-                    workflow?.ObserveCheck(name, passed, difference[..Math.Min(240, difference.Length)]);
                     if (details.Count >= 4 || passed != succeeded) continue;
                     var cited = check.GetProperty("evidence").EnumerateArray().Select(index => index.GetInt32())
                         .Where(i => i >= 0 && i < events.GetArrayLength()).Take(3).Select(i => $"{i}={events[i]}");

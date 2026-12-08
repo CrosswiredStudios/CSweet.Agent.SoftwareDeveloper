@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using CSweet.Agent.SDK;
+using CSweet.Memory;
 using CSweet.Agent.Testing;
 using CSweet.WorkManagement.Contracts;
 using Microsoft.Extensions.AI;
@@ -432,7 +433,34 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         using var model = new DiagnosticClient(command, module, check, python,
             mode is "orphan-publication" or "different-publication" or "long-evidence" or "new-assignment-branch" ? null : mode, () => savedFinalBatch, trial, invoice);
         var installation = Guid.NewGuid();
-        var host = new AgentTestHost(new SoftwareDeveloperAgent(model), runtime, installationId: installation.ToString());
+        var recalled = 0;
+        var storedLessons = new List<MemoryEpisode>();
+        var employee = Guid.NewGuid().ToString();
+        var business = Guid.NewGuid().ToString();
+        if (namedScenario)
+        {
+            runtime.RegisterCapability<CSweetMemoryCommand, MemoryCandidate[]>(CSweetMemoryCapabilities.Query, (request, _) =>
+            {
+                Assert.Equal("search", request.Operation);
+                Assert.Equal("employee:" + employee, request.Payload.GetProperty("partition").GetProperty("customNamespace").GetString());
+                recalled++;
+                if (mode == "scenario-swallowed") throw new TimeoutException("Optional memory is offline.");
+                var text = mode == "scenario-dispatched" ? VerificationMemory.Lesson + "\nVerified checkpoint: " + new string('a', 64)
+                    : "unrelated old ticket narrative";
+                return Task.FromResult(new[] { new MemoryCandidate(Guid.NewGuid(), MemoryLayer.Episodic, text, 1,
+                    MemoryTrustTier.AgentInference, MemoryConfirmationState.NotRequired, MemorySensitivity.Personal, null, null, [], "fixture") });
+            });
+            runtime.RegisterCapability<CSweetMemoryCommand, MemoryWriteResult>(CSweetMemoryCapabilities.Write, (request, _) =>
+            {
+                Assert.Equal("append-episode", request.Operation);
+                var episode = request.Payload.Deserialize<MemoryEpisode>(Web)!;
+                Assert.Equal("employee:" + employee, episode.Partition.CustomNamespace);
+                storedLessons.Add(episode);
+                return Task.FromResult(new MemoryWriteResult(episode.Id, true));
+            });
+        }
+        var host = new AgentTestHost(new SoftwareDeveloperAgent(model), runtime, namedScenario ? new(employee, "Developer", null, null, null, [], null, null, null) : null,
+            businessId: business, installationId: installation.ToString());
         var settings = new Dictionary<string, JsonElement> { ["llmProviderId"] = JsonSerializer.SerializeToElement(Guid.NewGuid().ToString()),
             ["llmModel"] = JsonSerializer.SerializeToElement("fixture") };
         try
@@ -447,6 +475,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 Assert.True(result.Succeeded, result.Error);
                 var actual = result.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
                 output.WriteLine(actual.Summary);
+                Assert.Equal(1, recalled);
+                Assert.Equal(mode == "scenario-dispatched", storedLessons.Count > 0);
                 if (mode == "scenario-dispatched")
                 {
                     Assert.Equal("code-published", actual.OutcomeCode);
@@ -748,6 +778,19 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         {
             await Task.Yield();
             calls++;
+            if (calls == 1 && mode?.StartsWith("scenario-", StringComparison.Ordinal) == true)
+            {
+                var pickup = string.Join("\n", messages.Select(m => m.Text));
+                Assert.Contains("Pickup dispatcher check on ", pickup);
+                Assert.Equal(mode == "scenario-dispatched", pickup.Contains("Source: memory episode ", StringComparison.Ordinal));
+                Assert.DoesNotContain("unrelated old ticket narrative", pickup);
+                Assert.Contains(mode switch
+                {
+                    "scenario-dispatched" => "dispatcher exit=23",
+                    "scenario-skipped" => "without executing",
+                    _ => "failed to propagate"
+                }, pickup);
+            }
             var last = messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>().LastOrDefault();
             var observed = last?.Result?.ToString() ?? "";
             if (mode is not ("browser" or "submit-restored" or "submit-broken") && calls is 11 or 3) LastCheck = observed;

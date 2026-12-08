@@ -166,6 +166,8 @@ internal sealed partial class AssignedDevelopmentService(
         if (await RecallTechnicalGuidanceAsync(stageExecutionId, context, cancellationToken) is { } recalled &&
             !technicalGuidance.Contains(recalled, StringComparer.Ordinal))
             technicalGuidance.Add(recalled);
+        if (VerificationMemory.Relevant(item) && await VerificationMemory.RecallAsync(context, cancellationToken) is { } lesson)
+            technicalGuidance.Add(lesson);
         string computeOptions;
         try
         {
@@ -245,6 +247,7 @@ internal sealed partial class AssignedDevelopmentService(
         using var chatClient = await _chatClients.CreateAsync(context, cancellationToken, ModelCallKinds.Implementation);
         var workflow = await DevelopmentWorkflow.LoadAsync(workspacePath,
             $"development/execution/{workspace.WorkspaceId:N}/{assignmentRevision}/{item.PlanningRevision}", item.Id, context, cancellationToken);
+        workflow.CurrentReceipts = () => progress.Validations.Summary(workspacePath);
         workflow.BindAttempt(operationId);
         if (workspace.ResumeSummary is { } resumed && resumed.SourceFingerprint == WorkspaceValidation.SourceFingerprint(workspacePath))
             workflow.ReconcileVerifiedChecks(resumed);
@@ -277,6 +280,22 @@ internal sealed partial class AssignedDevelopmentService(
         if (BrowserScenarioCheck.Required(item)) workflow.FirstBrowserCheck = scenarios.TryFirstBuildAsync;
         var needsVerifierChallenge = await ScenarioVerifierPreReview.AppliesAsync(item, workspacePath, cancellationToken);
         var namedScenarios = ScenarioVerifierPreReview.NamedScenarios(item);
+        // A retry may already contain the implementation. Measure the named route before the model chooses its next edit.
+        if (namedScenarios.Length > 0 && File.Exists(Path.Combine(workspacePath, "package.json")))
+        {
+            using var package = await PlannedVerification.ReadPackageAsync(workspacePath, cancellationToken);
+            if (package?.RootElement is { ValueKind: JsonValueKind.Object } manifest && manifest.TryGetProperty("scripts", out var scripts) &&
+                scripts.ValueKind == JsonValueKind.Object && scripts.TryGetProperty("scenario", out _))
+            {
+                var saved = await context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, cancellationToken);
+                var probe = await ScenarioVerifierPreReview.RunAsync(new("", [], []), workspacePath, shell, saved.Digest,
+                    cancellationToken, namedScenarios, checkVerifier: false);
+                var receipt = probe.Validations.Single();
+                technicalGuidance.Add($"Pickup dispatcher check on {saved.Digest}: {receipt.Succeeded} {receipt.DiagnosticExcerpt}. " +
+                    "Re-use measured work. Check the remaining ticket criteria and write the implementation outcome.");
+                if (receipt.Succeeded) await VerificationMemory.RememberAsync(context, saved.Digest, cancellationToken);
+            }
+        }
         string? verifiedCheckpoint = null;
         var actions = await ActionVerification.OpenAsync(workspacePath, cancellationToken);
         if (actions is not null) harnessOptions.ChatOptions.Tools.Add(actions);
@@ -313,7 +332,7 @@ internal sealed partial class AssignedDevelopmentService(
                 session,
                 BuildAssignmentPrompt(operationId, item, assignmentRevision,
                     technicalGuidance, dependencyPlans, reviewFeedback, managerDirections, discussion.CurrentThread) +
-                "\nRetained execution summary (context only; revalidate current source before publication): " + JsonSerializer.Serialize(workspace.ResumeSummary) +
+                "\nRetained execution summary (context only; revalidate current source before publication): " + JsonSerializer.Serialize(workspace.ResumeSummary?.SourceFingerprint == WorkspaceValidation.SourceFingerprint(workspacePath) ? workspace.ResumeSummary : null) +
                 "\nCurrent trusted resource policy: " + JsonSerializer.Serialize(context.Resources) + ". Use request_workload_memory before a heavy command when evidence indicates a larger VM is needed.\n" +
                 "\n" + browserRuntime + "\n" + BrowserDeliveryRecipe.GuidanceReference +
                 "\n" + BrowserSmokeCheck.AssignmentNote(item) +
@@ -357,7 +376,10 @@ internal sealed partial class AssignedDevelopmentService(
                 checkedCandidate = await ReviewRegression.VerifyAsync(checkedCandidate, reviewFeedback, workspacePath, progress.Validations, shell, token);
             if ((!needsVerifierChallenge && namedScenarios.Length == 0) || checkedCandidate.Validations.Any(x => !x.Succeeded)) return checkedCandidate;
             verifiedCheckpoint = (await context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, token)).Digest;
-            return await ScenarioVerifierPreReview.RunAsync(checkedCandidate, workspacePath, shell, verifiedCheckpoint, token, namedScenarios, needsVerifierChallenge);
+            var verified = await ScenarioVerifierPreReview.RunAsync(checkedCandidate, workspacePath, shell, verifiedCheckpoint, token, namedScenarios, needsVerifierChallenge);
+            if (namedScenarios.Length > 0 && verified.Validations.Last().Succeeded)
+                await VerificationMemory.RememberAsync(context, verifiedCheckpoint, token);
+            return verified;
         });
         var resumeSummary = progress.Validations.Summary(workspacePath);
         var finalCheckpoint = await context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, cancellationToken,

@@ -16,6 +16,7 @@ internal sealed record ExecutionBudget
     public int LastImprovementTurn { get; init; }
     public bool Extended { get; init; }
     public bool ActionCorrectionOffered { get; init; }
+    public string? ObservationSource { get; init; }
     public string[] Observations { get; init; } = [];
     public Dictionary<string, int> FailureCounts { get; init; } = new(StringComparer.Ordinal);
     public int LatestFailureCount { get; init; }
@@ -93,14 +94,19 @@ internal sealed partial class DevelopmentWorkflow
     internal void ObserveCheck(string name, bool passed, string detail)
     {
         var identity = (passed ? "passed:" : "failed:") + name;
-        var fresh = Budget.Observations.Length < 256 && !Budget.Observations.Contains(identity, StringComparer.Ordinal);
+        // Count a verifier once per outcome on this source. Browser assertions are aggregated
+        // by suite before this point, so older scenarios cannot exhaust the progress signal.
+        var source = WorkspaceValidation.SourceFingerprint(root);
+        string[] observations = source == Budget.ObservationSource ? Budget.Observations : [];
+        var fresh = !observations.Contains(identity, StringComparer.Ordinal);
         var failures = Budget.FailureCounts;
         var count = failures.GetValueOrDefault(name);
         if (!passed && (count > 0 || failures.Count < 256))
             failures = new Dictionary<string, int>(failures, StringComparer.Ordinal) { [name] = ++count };
         Budget = Budget with {
             FailureCounts = failures, LatestFailureCount = passed ? Budget.LatestFailureCount : count,
-            Observations = fresh ? [.. Budget.Observations, identity] : Budget.Observations,
+            ObservationSource = source,
+            Observations = fresh ? [.. observations, identity] : observations,
             LastImprovementTurn = fresh ? Budget.Turns : Budget.LastImprovementTurn,
             LastVerified = passed ? name : Budget.LastVerified,
             LastFailureResolved = passed && (Budget.LastFailureResolved ||
