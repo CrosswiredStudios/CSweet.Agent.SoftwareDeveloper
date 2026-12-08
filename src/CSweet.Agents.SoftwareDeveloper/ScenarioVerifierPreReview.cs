@@ -8,6 +8,18 @@ internal static class ScenarioVerifierPreReview
 {
     internal const string Command = "node .csweet/pre-review-scenario.mjs";
 
+    internal static string[] NamedScenarios(WorkItem item)
+    {
+        // Only execute literal names in affirmative verification instructions. Never pass plan prose to the shell.
+        var instructions = new[] { item.Description }.Concat(item.Planning?.Requirements ?? item.Delivery?.Requirements ?? item.Development?.Requirements ?? [])
+            .Concat(item.Planning?.AcceptanceCriteria ?? []);
+        var pattern = @"(?:^|[.\n]\s*)Verification:\s*(?:Run\s+)?`?npm run scenario -- (?<name>[a-zA-Z0-9][a-zA-Z0-9_-]{0,79})`?(?=$|[.;]|\s+(?:through|with|must|exits?|before|using|to)\b)";
+        return instructions.Where(text => !string.IsNullOrWhiteSpace(text))
+            .SelectMany(text => System.Text.RegularExpressions.Regex.Matches(text!, pattern,
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant))
+            .Select(match => match.Groups["name"].Value).Distinct(StringComparer.Ordinal).ToArray();
+    }
+
     // This probe challenges one public verifier contract. Unrelated browser work publishes its own measured checks.
     internal static async Task<bool> AppliesAsync(WorkItem item, string root, CancellationToken token)
     {
@@ -23,7 +35,7 @@ internal static class ScenarioVerifierPreReview
     }
 
     internal static async Task<SoftwareDevelopmentOutcome> RunAsync(SoftwareDevelopmentOutcome outcome, string root,
-        BoundedWorkspaceShell shell, string checkpoint, CancellationToken token)
+        BoundedWorkspaceShell shell, string checkpoint, CancellationToken token, string[]? namedScenarios = null, bool checkVerifier = true)
     {
         if (checkpoint.Length is not (40 or 64) || !checkpoint.All(char.IsAsciiHexDigit))
             throw new InvalidOperationException("Pre-review requires an acknowledged source checkpoint.");
@@ -54,12 +66,15 @@ internal static class ScenarioVerifierPreReview
                 await PlatformGitWorkspaceClient.RestoreSourceAsync(archive, sourcePath, token);
                 argument += " " + snapshot;
             }
+            foreach (var scenario in namedScenarios ?? []) argument += " --scenario " + scenario;
+            if (checkVerifier) argument += " --verifier";
             run = await shell.RunAsync(Command + " " + argument, token);
         }
         finally { if (Directory.Exists(sourcePath)) Directory.Delete(sourcePath, true); }
         var rows = run.Stdout.Split('\n', StringSplitOptions.TrimEntries)
             .Where(line => line.Contains(" | observed hits=", StringComparison.Ordinal)).ToList();
-        var passed = !run.TimedOut && run.ExitCode == 0 && rows.Count == 6;
+        var expected = (checkVerifier ? 6 : 0) + (namedScenarios?.Length ?? 0);
+        var passed = !run.TimedOut && run.ExitCode == 0 && rows.Count == expected;
         var detail = $"Runtime verifier challenge on checkpoint {checkpoint}.\n" + string.Join("\n", rows);
         if (!passed) detail += "\n" + DevelopmentDiagnostics.SanitizeBlocker(run.Stderr);
         return outcome with { Validations = [.. outcome.Validations, new(Command, passed, !passed && run.ExitCode == 0 ? -1 : run.ExitCode, detail)] };

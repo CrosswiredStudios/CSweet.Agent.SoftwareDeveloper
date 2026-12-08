@@ -44,6 +44,14 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     public Task Prism_Breaker_line_zero_returns_to_the_model_for_a_verified_edit() =>
         RunAssignedAsync(true, "line-zero");
 
+    [Fact, Trait("Category", "AgentHarness")]
+    public Task Stale_guarded_edit_returns_current_lines_and_publishes_after_verified_repair() =>
+        RunAssignedAsync(true, "stale-line");
+
+    [Fact, Trait("Category", "AgentHarness")]
+    public Task Repeated_stale_guarded_edits_block_without_publication() =>
+        RunAssignedAsync(true, "stale-line-repeated");
+
     [Theory, Trait("Category", "AgentHarness")]
     [InlineData("review-red-green")]
     [InlineData("review-control")]
@@ -73,6 +81,12 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     [Fact, Trait("Category", "AgentHarness")]
     public Task Failed_clean_build_in_the_planned_pre_review_withholds_publication() =>
         RunAssignedAsync(true, "pre-review-required");
+
+    [Theory, Trait("Category", "AgentHarness")]
+    [InlineData("scenario-skipped")]
+    [InlineData("scenario-swallowed")]
+    [InlineData("scenario-dispatched")]
+    public Task Named_scenario_must_execute_and_propagate_runner_failure(string mode) => RunAssignedAsync(true, mode);
 
     [Theory, Trait("Category", "AgentHarness")]
     [InlineData("orphan-publication")]
@@ -284,6 +298,20 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             fixture.Clear();
             foreach (var file in invoice.BaseFiles) fixture[file.Key] = file.Value;
         }
+        var namedScenario = mode?.StartsWith("scenario-", StringComparison.Ordinal) == true;
+        if (namedScenario)
+        {
+            var node = OperatingSystem.IsWindows()
+                ? "call \"" + (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
+                    .Select(dir => Path.Combine(dir.Trim('"'), "node.exe")).First(File.Exists) + "\""
+                : "node";
+            fixture["package.json"] = JsonSerializer.Serialize(new { scripts = new Dictionary<string, string> {
+                ["scenario"] = node + " dispatch.cjs", ["verify-wall-reflection"] = "node wall.cjs" } });
+            fixture["wall.cjs"] = "console.log('wall reflection verified');";
+            fixture["dispatch.cjs"] = mode == "scenario-skipped" ? "// Exits zero without dispatching."
+                : "const child = require('node:child_process').spawnSync(process.execPath, ['wall.cjs'], {stdio:'inherit'});" +
+                  (mode == "scenario-dispatched" ? "process.exitCode = child.status ?? 1;" : "");
+        }
         if (mode == "pre-review-required")
         {
             fixture["package.json"] = """{"name":"prism-break","version":"1.0.0","scripts":{"build":"node fail.cjs"}}""";
@@ -312,6 +340,9 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             Requirements = ["Verification: `pnpm run build` exits 0. `pnpm run test:ball-launch` exits 0 only when both input cases pass."] } };
         if (mode == "pre-review-required") item = item with { Planning = new WorkItemPlanningSpecification(
             ["Verify scripts/verify-scenario-harness.mjs rejects a non-deterministic seed, ignored reset or fetched external assets."], ["The verifier detects every fault."]) };
+        if (namedScenario) item = item with { Planning = new(
+            ["Verification: Run npm run scenario -- wall-reflection through the task-2 runner with fixed trajectories."],
+            ["The reflected velocity matches the fixture."]) };
         var assignment = Empty<WorkExecutionAssignment>() with
         {
             Scope = "Task", SprintId = Guid.NewGuid(), SprintExecutionId = Guid.NewGuid(), PolicyRevisionId = Guid.NewGuid(),
@@ -411,6 +442,25 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             try { result = await host.ExecuteCapabilityAsync(WorkManagementCapabilityNames.ExecutionRun, assignment); }
             finally { output.WriteLine(model.LastCheck); }
             report?.Invoke(result);
+            if (namedScenario)
+            {
+                Assert.True(result.Succeeded, result.Error);
+                var actual = result.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
+                output.WriteLine(actual.Summary);
+                if (mode == "scenario-dispatched")
+                {
+                    Assert.Equal("code-published", actual.OutcomeCode);
+                    Assert.Contains(Assert.Single(publications).Validations!, v => v.Succeeded &&
+                        v.DiagnosticExcerpt?.Contains("wall-reflection | observed hits=1") == true && v.DiagnosticExcerpt.Contains("dispatcher exit=23"));
+                }
+                else
+                {
+                    Assert.Empty(publications);
+                    Assert.Equal(WorkExecutionDispositions.Blocked, actual.Disposition);
+                    Assert.Contains(mode == "scenario-skipped" ? "without executing" : "failed to propagate", actual.Summary);
+                }
+                return;
+            }
             if (mode == "pre-review-required")
             {
                 Assert.Empty(publications);
@@ -429,6 +479,14 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             {
                 trial.Published = publications.Count == 1;
                 Assert.True(publications.Count <= 1);
+                return;
+            }
+            if (mode == "stale-line-repeated")
+            {
+                var blocked = result.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
+                Assert.Equal("blocked", blocked.OutcomeCode);
+                Assert.Contains("after two recovery attempts", blocked.Summary);
+                Assert.Empty(publications);
                 return;
             }
             if (mode == "queue-still-busy")
@@ -620,7 +678,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             }
             var validation = Assert.Single(Assert.Single(publications).Validations!);
             Assert.True(validation.Command == command && validation.Succeeded && validation.ExitCode == 0);
-            if (mode is "record-export" or "large-read" or "line-zero" or "queue-cleared") return; // The single publication carries the successful check.
+            if (mode is "record-export" or "large-read" or "line-zero" or "stale-line" or "queue-cleared") return; // The single publication carries the successful check.
             if (mode is "tool-limit" or "empty-stop")
             {
                 if (mode == "empty-stop")
@@ -726,7 +784,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     new { requirement = "Inspect modules", verification = "Inspect project metadata" },
                     new { requirement = "Connect scene to player", verification = command },
                     new { requirement = "Deliver checked module", verification = "Verify saved receipt" } } });
-            else if (mode == "pre-review-required")
+            else if (mode == "pre-review-required" || mode?.StartsWith("scenario-", StringComparison.Ordinal) == true)
             {
                 if (calls >= 4 && calls % 2 == 0) { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
                 action = calls == 2 ? Write(module, "def create_player(): return 1\n")
@@ -896,13 +954,15 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     changedFiles = new[] { "index.html" }, validations = new[] { new { command } } }));
                 else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
             }
-            else if (mode is "line-zero" or "queue-cleared" or "queue-still-busy")
+            else if (mode is "line-zero" or "stale-line" or "stale-line-repeated" or "queue-cleared" or "queue-still-busy")
             {
-                if (calls == 2 || (mode == "queue-still-busy" && calls > 2))
+                if (calls == 2 || (mode is "queue-still-busy" or "stale-line-repeated" && calls > 2))
                 {
-                    if (mode != "line-zero") throw new InvalidOperationException(
+                    if (mode is not ("line-zero" or "stale-line" or "stale-line-repeated")) throw new InvalidOperationException(
                         "The MCP service rejected the request: The inference queue is full or this work already has an active request.");
-                    action = Call("file_access_replace_lines", new { fileName = module, edits = new[] {
+                    if (mode is "stale-line" or "stale-line-repeated") action = Call("file_access_replace_lines", new { fileName = module, edits = new[] {
+                        new { line_number = 1, expected_line = "# obsolete module", new_line = "# wrong" } } });
+                    else action = Call("file_access_replace_lines", new { fileName = module, edits = new[] {
                         new { line_number = 1, new_line = "# partial edit must not persist\n" }, new { line_number = 0, new_line = "wrong" } } });
                 }
                 else if (calls == 3)
@@ -912,6 +972,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                         Assert.Contains("3956 lines", observed);
                         Assert.Contains("one-based", observed);
                     }
+                    if (mode == "stale-line") Assert.Contains("1: # initial module", observed);
                     action = Call("search_source_context", new { fileName = module, terms = new[] { "initial", "module" } });
                 }
                 else if (calls == 4)
