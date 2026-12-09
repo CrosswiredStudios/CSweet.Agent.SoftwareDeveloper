@@ -38,7 +38,7 @@ internal sealed partial class AssignedDevelopmentService(
             var output = await ExecuteAssignedTicketAsync(
                 assignment.AttemptId, assignment.AssignmentRevision,
                 assignment.BoardId, item, ReadDependencyPlans(assignment, item), ReadReviewFeedback(assignment),
-                assignment.PriorOutcomes, assignment.Identifier ?? item.Title, ManagerDirections(assignment), assignment.StageExecutionId, context, cancellationToken);
+                assignment.PriorOutcomes, assignment.Identifier ?? item.Title, ManagerDirections(assignment), assignment.Evidence, assignment.StageExecutionId, context, cancellationToken);
             var evidence = new List<WorkExecutionEvidence>
             {
                 new("commit", "Source commit", output.CommitSha)
@@ -151,6 +151,7 @@ internal sealed partial class AssignedDevelopmentService(
         IReadOnlyList<WorkExecutionOutcomeV1>? priorOutcomes,
         string itemIdentifier,
         IReadOnlyList<string> managerDirections,
+        IReadOnlyList<WorkExecutionEvidence> evidence,
         Guid stageExecutionId,
         AgentRuntimeContext context,
         CancellationToken cancellationToken)
@@ -236,6 +237,9 @@ internal sealed partial class AssignedDevelopmentService(
         var contextBudget = new ContextBudget(maxContextWindowTokens - maxOutputTokens);
         await using var shell = SoftwareDeveloperHarness.CreateShell(workspacePath);
         var progress = new WorkspaceProgress(item.Id, context.ReportProgressAsync, _logger, workspacePath: workspacePath);
+        var repair = WorkspaceTimeoutRepair.From(evidence, workspace, workspacePath);
+        progress.TimeoutRepair = repair;
+        if (repair is not null) technicalGuidance.Add(repair.Guidance);
         var sizing = new WorkspaceResourceSizing(workspace, assignmentRevision, context, progress.Validations);
         shell.BeforeCommand = sizing.BeforeCommandAsync;
         // Read deterministic project/profile inputs before spending a model turn or
@@ -266,6 +270,7 @@ internal sealed partial class AssignedDevelopmentService(
         harnessOptions.ChatOptions!.Tools = [progress.ShellTool(shell), progress.ShellBatchTool(shell,
             token => context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, token,
                 resumeSummary: progress.Validations.Summary(workspacePath))), sizing.Tool(shell)];
+        if (repair is not null) harnessOptions.ChatOptions.Tools.Add(progress.TimeoutRecheckTool(shell, repair));
         if (dependencyPlans.Any(p => p.Content.Length > DocumentPageCharacters))
             harnessOptions.ChatOptions.Tools.Add(DependencyReader(dependencyPlans));
         var browser = new BrowserSmokeCheck.Session(workspacePath, progress, shell,
@@ -340,7 +345,7 @@ internal sealed partial class AssignedDevelopmentService(
                 workspacePath,
                 cancellationToken, token => context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, token,
                     resumeSummary: progress.Validations.Summary(workspacePath)),
-                () => discussion.Pending is not null, shell, workflow, verifyOnEntry: managerDirections.Count == 0,
+                () => discussion.Pending is not null, shell, workflow, verifyOnEntry: managerDirections.Count == 0 && repair is null,
                 contextBudget: contextBudget, readOutcome: ReadReportAsync);
         }
         catch (Exception error) when (error is not OperationCanceledException && discussion.Pending is not null)
@@ -352,7 +357,9 @@ internal sealed partial class AssignedDevelopmentService(
         ArgumentNullException.ThrowIfNull(outcome);
         var submission = new BrowserSubmission(workspacePath, progress.Validations, shell, browser, scenarios,
             BrowserSmokeCheck.Required(item), BrowserScenarioCheck.Required(item),
-            PlannedVerification.RequiredPackageChecks(item.Planning?.Requirements ?? item.Delivery?.Requirements ?? item.Development?.Requirements ?? []));
+            [.. PlannedVerification.RequiredPackageChecks(item.Planning?.Requirements ?? item.Delivery?.Requirements ?? item.Development?.Requirements ?? []),
+             .. (repair is { IsVerifier: true } && workflow.Plan is { } plan && PlannedVerification.NamesProjectCheck(plan, repair.Command)
+                 ? new[] { repair.Command } : Array.Empty<string>())], repair);
         outcome = await progress.Validations.VerifyWithRepairAsync(outcome, shell, workspacePath, async (failed, token) =>
         {
             await context.Platform.Git.UploadAsync(workspace, assignmentRevision, token);
@@ -364,7 +371,7 @@ internal sealed partial class AssignedDevelopmentService(
                     reviewFeedback, managerDirections, discussion.CurrentThread) +
                 ValidationRepairPrompt(failed),
                 workspacePath, token, ct => context.Platform.Git.UploadAsync(workspace, assignmentRevision, ct),
-                () => discussion.Pending is not null, shell, workflow, contextBudget: contextBudget, readOutcome: ReadReportAsync);
+                () => discussion.Pending is not null, shell, workflow, verifyOnEntry: repair is null, contextBudget: contextBudget, readOutcome: ReadReportAsync);
             if (discussion.Pending is { } waiting) throw new TicketResponseRequiredException(waiting);
             ArgumentNullException.ThrowIfNull(repaired);
             return repaired;

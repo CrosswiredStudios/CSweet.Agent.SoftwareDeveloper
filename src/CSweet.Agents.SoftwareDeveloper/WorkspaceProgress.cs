@@ -13,6 +13,13 @@ internal sealed class WorkspaceProgress(Guid itemId, Func<object, CancellationTo
     int operationLimit = 500, string? workspacePath = null)
 {
     internal WorkspaceValidation Validations { get; } = new();
+    internal WorkspaceTimeoutRepair? TimeoutRepair { get; set; }
+    internal AIFunction TimeoutRecheckTool(BoundedWorkspaceShell shell, WorkspaceTimeoutRepair repair) =>
+        AIFunctionFactory.Create(async (string observedEnvironmentChange, CancellationToken cancellationToken) =>
+            string.IsNullOrWhiteSpace(observedEnvironmentChange)
+                ? "Describe the observed environment change before explicitly rerunning the timed-out command."
+                : (await RunShellCoreAsync(shell, repair.Command, cancellationToken, diagnosed: true)).Output,
+            "recheck_after_timeout", "Rerun the interrupted command after diagnosing and correcting an external cause without changing source.");
     internal string? BrowserRuntimeProbe { get; set; }
     private readonly SemaphoreSlim _reports = new(1, 1);
     private readonly object _sync = new();
@@ -108,8 +115,11 @@ internal sealed class WorkspaceProgress(Guid itemId, Func<object, CancellationTo
         return output;
     }
 
-    internal async Task<(string Output, bool Succeeded, int ExitCode)> RunShellCoreAsync(BoundedWorkspaceShell shell, string command, CancellationToken token)
+    internal async Task<(string Output, bool Succeeded, int ExitCode)> RunShellCoreAsync(BoundedWorkspaceShell shell, string command, CancellationToken token, bool diagnosed = false)
     {
+        if (!diagnosed && TimeoutRepair is { } repair && command.Trim() == repair.Command &&
+            workspacePath is not null && WorkspaceValidation.SourceFingerprint(workspacePath) == repair.Source)
+            return ("Deferred on unchanged source. No command ran and no validation receipt was recorded. " + repair.Guidance, false, -1);
         var operation = Interlocked.Increment(ref _operations);
         var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(command)));
         int repeated;

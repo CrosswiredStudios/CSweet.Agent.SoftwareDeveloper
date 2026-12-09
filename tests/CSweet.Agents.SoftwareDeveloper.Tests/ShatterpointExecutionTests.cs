@@ -22,6 +22,11 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
     private static T Empty<T>() => JsonSerializer.Deserialize<T>("{}", Web)!;
 
+    [Theory, Trait("Category", "AgentHarness")]
+    [InlineData("timeout-repaired")]
+    [InlineData("timeout-still-broken")]
+    public Task Retried_verifier_requires_diagnosis_and_real_verification(string mode) => RunAssignedAsync(false, mode);
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -165,6 +170,13 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             await RunAssignedAsync(false, mode);
         }
         finally { Environment.SetEnvironmentVariable("CHROMIUM_PATH", previous); }
+    }
+
+    public async Task<AgentWorkResult> RunTimeoutRepairAsync(WorkExecutionAssignment delivery)
+    {
+        AgentWorkResult? observed = null;
+        await RunAssignedAsync(false, "timeout-repaired", delivery, result => observed = result);
+        return Assert.IsType<AgentWorkResult>(observed);
     }
 
     internal async Task RunAssignedAsync(bool python, string? mode = null, WorkExecutionAssignment? delivery = null,
@@ -319,13 +331,35 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             fixture["package-lock.json"] = """{"name":"prism-break","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"prism-break","version":"1.0.0"}}}""";
             fixture["fail.cjs"] = "console.error('independent clean build failed'); process.exit(1)";
         }
+        if (mode?.StartsWith("timeout-", StringComparison.Ordinal) == true)
+        {
+            command = "npm run verify:scaffold";
+            module = "port.cjs";
+            fixture.Clear();
+            var node = OperatingSystem.IsWindows() ? "node.exe" : "node";
+            var executable = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
+                .Select(directory => Path.Combine(directory.Trim('"'), node)).First(File.Exists);
+            var verify = (OperatingSystem.IsWindows() ? "call " : "") + $"\"{executable}\" verify.cjs";
+            fixture["package.json"] = JsonSerializer.Serialize(new { name = "fixture", version = "1.0.0",
+                scripts = new Dictionary<string,string> { ["verify:scaffold"] = verify } });
+            fixture[module] = "module.exports = text => text === 'Local: 4173';";
+            fixture["verify.cjs"] = """
+                const accepts = require('./port.cjs');
+                const assert = require('node:assert/strict');
+                assert.equal(accepts('Local: \x1b[1m4173\x1b[0m'), true);
+                assert.equal(accepts('Local: \x1b[1m5173\x1b[0m'), false);
+                """;
+        }
         using (var zip = new ZipArchive(source, ZipArchiveMode.Create, true))
             foreach (var (file, content) in fixture)
             {
                 using var writer = new StreamWriter(zip.CreateEntry(file).Open());
                 writer.Write(content);
             }
-        var workspace = Guid.NewGuid();
+        var workspace = mode == "timeout-repaired" && delivery is not null
+            ? JsonSerializer.Deserialize<JsonElement>(Assert.Single(delivery.Evidence, e => e.Kind == "workspace-command-timeout").Value)
+                .GetProperty("workspaceId").GetGuid()
+            : Guid.NewGuid();
         var root = PlatformGitWorkspaceClient.LocalWorkspacePath(workspace);
         var item = Empty<WorkItem>() with { Id = delivery?.TaskItemId ?? Guid.NewGuid(), Title = "Connect scene and player modules",
             Development = new(Guid.NewGuid(), "linux", ["Use the project check"], ["Scene can construct the player"]) };
@@ -352,6 +386,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             AssignmentRevision = delivery?.AssignmentRevision ?? 1, Evidence = delivery?.Evidence ?? [], PriorOutcomes = [], Item = JsonSerializer.SerializeToElement(new {}),
             Input = JsonSerializer.SerializeToElement(new { allowedOutcomeCodes = new[] { "code-published", "blocked" } })
         };
+        if (delivery is not null && mode == "timeout-repaired") assignment = delivery;
         if (mode == "correct-finding-report" || mode?.StartsWith("review-", StringComparison.Ordinal) == true)
         {
             var reviewed = new string('b', 40);
@@ -363,6 +398,9 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         }
         if (mode?.StartsWith("review-current-", StringComparison.Ordinal) == true)
             assignment = assignment with { PriorOutcomes = ReviewHistoryFixture.ThreeRounds() };
+        if (delivery is null && mode?.StartsWith("timeout-", StringComparison.Ordinal) == true)
+            assignment = assignment with { Attempt = 7, Evidence = [new("workspace-command-timeout", command,
+                JsonSerializer.Serialize(new { workspaceId = workspace, checkpoint = new string('b', 40) }))] };
         var states = new Dictionary<string, AgentOperatingStateResponse>();
         var savedFinalBatch = false;
         var saves = new List<(string Digest, string Metadata)>();
@@ -488,6 +526,22 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     Assert.Empty(publications);
                     Assert.Equal(WorkExecutionDispositions.Blocked, actual.Disposition);
                     Assert.Contains(mode == "scenario-skipped" ? "without executing" : "failed to propagate", actual.Summary);
+                }
+                return;
+            }
+            if (mode?.StartsWith("timeout-", StringComparison.Ordinal) == true)
+            {
+                Assert.True(result.Succeeded, result.Error);
+                var actual = result.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
+                if (mode == "timeout-repaired")
+                {
+                    Assert.True(actual.OutcomeCode == "code-published", actual.Summary + " " + string.Join(", ", actual.Diagnostics ?? []));
+                    Assert.Contains(Assert.Single(publications).Validations!, v => v.Command == command && v.Succeeded && v.ExitCode == 0);
+                }
+                else
+                {
+                    Assert.Empty(publications);
+                    Assert.Equal(WorkExecutionDispositions.Blocked, actual.Disposition);
                 }
                 return;
             }
@@ -995,6 +1049,23 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 else if (calls == 3) action = Call("execute_workspace_command", new { command });
                 else if (calls == 4) action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new { summary = "Verified live record",
                     changedFiles = new[] { "index.html" }, validations = new[] { new { command } } }));
+                else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
+            }
+            else if (mode?.StartsWith("timeout-", StringComparison.Ordinal) == true)
+            {
+                if (calls == 2) action = Call("execute_workspace_command", new { command });
+                else if (calls == 3)
+                {
+                    Assert.Contains("Deferred on unchanged source", observed);
+                    action = Call("file_access_read", new { fileName = module });
+                }
+                else if (calls == 4) action = Write(module, mode == "timeout-repaired"
+                    ? "module.exports = text => require('node:util').stripVTControlCharacters(text) === 'Local: 4173';"
+                    : "module.exports = text => text.includes('Local:');");
+                else if (calls == 5) action = Call("execute_workspace_command", new { command = "node --check verify.cjs" });
+                else if (calls == 6) action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
+                    summary = "Checked the verifier", changedFiles = new[] { module }, validations = new[] { new { command = "node --check verify.cjs" } }
+                }));
                 else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
             }
             else if (mode is "line-zero" or "stale-line" or "stale-line-repeated" or "queue-cleared" or "queue-still-busy")
