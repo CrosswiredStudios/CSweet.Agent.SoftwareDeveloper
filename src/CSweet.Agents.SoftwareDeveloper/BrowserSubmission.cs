@@ -6,7 +6,7 @@ namespace CSweet.Agents.SoftwareDeveloper;
 /// <summary>Run the submitted browser candidate's checks in dependency order before publication.</summary>
 internal sealed class BrowserSubmission(string root, WorkspaceValidation validation, BoundedWorkspaceShell shell,
     BrowserSmokeCheck.Session smoke, BrowserScenarioCheck.Session scenarios, bool requireSmoke, bool requireScenarios,
-    IReadOnlyList<string> requiredPackageChecks)
+    IReadOnlyList<string> requiredPackageChecks, WorkspaceTimeoutRepair? timeoutRepair = null)
 {
     internal async Task<SoftwareDevelopmentOutcome> VerifyAsync(SoftwareDevelopmentOutcome candidate, CancellationToken token)
     {
@@ -14,6 +14,10 @@ internal sealed class BrowserSubmission(string root, WorkspaceValidation validat
         candidate = candidate with { Validations = [.. candidate.Validations,
             .. requiredPackageChecks.Where(command => !submitted.Contains(command))
                 .Select(command => new SoftwareDevelopmentValidation(command, false, -1))] };
+        if (timeoutRepair is { } repair && candidate.Validations.Any(v => v.Command.Trim() == repair.Command) &&
+            WorkspaceValidation.SourceFingerprint(root) == repair.Source &&
+            !validation.Summary(root).Validations.Any(v => v.Command == repair.Command && v.Succeeded && v.ExitCode == 0))
+            return candidate with { Validations = [new(repair.Command, false, -1, repair.Guidance)] };
         if (!requireSmoke && !requireScenarios)
         {
             var checkedProject = await validation.VerifyAsync(candidate, shell, root, token);
