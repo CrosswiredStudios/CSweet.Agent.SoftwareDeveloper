@@ -39,8 +39,53 @@ internal static class ProductionEstimation
         // Use the same initial sizing policy as the production specialist kit, with
         // explicit assumptions. A proposal is not an execution or calendar commitment.
         using var client=await createClient(ct);
-        return await WorkPlanningJudgments.EstimateAsync(artifact.Payload,scope.RequestFingerprint,context,client,null,ct);
+        if (!artifact.Payload.TryGetProperty("effortBasis", out var basis) || basis.ValueKind != JsonValueKind.String ||
+            basis.GetString() is not { Length: 64 } binding || !binding.All(Uri.IsHexDigit))
+            return await WorkPlanningJudgments.EstimateAsync(artifact.Payload,scope.RequestFingerprint,context,client,null,ct);
+
+        // Bind reuse to the same author and actual inputs. An older Producer without an explicit
+        // staffing basis uses the original envelope-specific assessment path.
+        var work = artifact.Payload.GetProperty("WorkItems").EnumerateArray().Select(item =>
+            item.EnumerateObject().Where(p => p.Name is not ("EstimatePoints" or "EstimateSourceDigest" or "AssignmentDecisionFingerprint"))
+                .OrderBy(p => p.Name, StringComparer.Ordinal).ToDictionary(p => p.Name, p => p.Value)).ToArray();
+        var key = AgentOperatingStateKey.Create("developer-effort:v1", new {
+            request.WorkContext.WorkstreamId, request.Counterpart.OrganizationUserId, context.InstallationId,
+            scope.BoardId, scope.RoleKey, binding, scope.PlanningDigest, work,
+            direction = artifact.Payload.TryGetProperty("capacityDirection", out var direction) ? (JsonElement?)direction : null });
+        var retained = await DurableWorkHandoff.GetOrCreateAsync(key, "developer.effort.v1", async () => {
+            var initial = await WorkPlanningJudgments.EstimateAsync(artifact.Payload,scope.RequestFingerprint,context,client,null,ct);
+            return new RetainedEffort(artifact.Digest, initial.Artifact ?? throw new InvalidOperationException(initial.Content));
+        }, context, ct);
+        var prior = retained.Proposal;
+        if (prior.Key == artifact.Key && (retained.InputDigest != artifact.Digest ||
+            prior.Payload.GetProperty("PlanningRevision").GetInt64() != scope.PlanningRevision))
+            return AgentCoordinationTurnResult.Blocked("The estimate request key already belongs to a different revision.");
+        if (prior.Key == artifact.Key)
+            return AgentCoordinationTurnResult.Completed("Estimated the assigned scope. Staffing and preflight are still required.", prior);
+
+        var revisionKey = AgentOperatingStateKey.Create("developer-effort-review:v1", new { effortKey = key, artifact.Key, artifact.Digest });
+        var revised = await DurableWorkHandoff.GetOrCreateAsync(revisionKey, "developer.effort-review.v1", async () => {
+            var notes = await AgentModelJson.ReadAsync(client, [
+                new(Microsoft.Extensions.AI.ChatRole.System, "Review technical prerequisites for these previously estimated tickets. Effort and staffing inputs are unchanged. Return only {assumptions:[],blockers:[]} with concise current conditions. Do not infer that a dependency was met from a planning revision."),
+                new(Microsoft.Extensions.AI.ChatRole.User, JsonSerializer.Serialize(new { work,
+                    priorAssumptions = prior.Payload.GetProperty("Assumptions"), priorBlockers = prior.Payload.GetProperty("Blockers") }, JsonOptions))
+            ], new AgentModelJsonRequest<ReviewNotes>("estimate prerequisites") { CorrectionLimit = 1,
+                Normalize = n => n.Assumptions is not null && n.Blockers is not null ? n :
+                    throw new AgentModelJsonException("Supply both assumptions and blockers arrays.") }, ct);
+            var payload = System.Text.Json.Nodes.JsonNode.Parse(prior.Payload.GetRawText())!.AsObject();
+            payload["PlanningRevision"] = scope.PlanningRevision;
+            payload["AssessmentStateKey"] = revisionKey;
+            payload["Assumptions"] = JsonSerializer.SerializeToNode(notes.Assumptions);
+            payload["Blockers"] = JsonSerializer.SerializeToNode(notes.Blockers);
+            payload.Remove("ProposalDigest");
+            payload["ProposalDigest"] = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { artifact.Key, payload })));
+            return prior with { Key = artifact.Key, Payload = JsonSerializer.SerializeToElement(payload) };
+        }, context, ct);
+        return AgentCoordinationTurnResult.Completed("Confirmed the existing effort and reviewed prerequisites for the current revision.", revised);
     }
+
+    private sealed record RetainedEffort(string InputDigest, AgentCoordinationArtifactSubmission Proposal);
+    private sealed record ReviewNotes(string[] Assumptions, string[] Blockers);
 
     private static bool HasText(IReadOnlyList<string>? values) =>
         values is { Count: > 0 } && values.All(x => !string.IsNullOrWhiteSpace(x));
