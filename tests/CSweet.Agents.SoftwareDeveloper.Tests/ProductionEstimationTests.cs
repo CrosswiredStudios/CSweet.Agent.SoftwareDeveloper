@@ -7,6 +7,45 @@ namespace CSweet.Agents.SoftwareDeveloper.Tests;
 
 public sealed class ProductionEstimationTests
 {
+    [Theory, Trait("Category", "AgentHarness")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Neon_Breaker_reuses_owner_effort_only_for_unchanged_technical_scope(bool changeScope)
+    {
+        var original=Request("game-engineer");
+        var factory=new EstimateFactory();
+        var runtime=Runtime();
+        AgentCoordinationArtifactSubmission? answer=null;
+        runtime.RegisterCapability<RespondToAgentCoordinationRequest,AgentCoordinationSession>(CommunicationCapabilities.CoordinationRespond,(reply,_)=>{
+            answer=reply.Artifact;
+            return Task.FromResult(new AgentCoordinationSession(reply.SessionId,Guid.NewGuid(),default,default,default,original.Counterpart,
+                original.Self,"Estimate","Estimate",[],"Completed",2,2,null,false,null,DateTimeOffset.UtcNow,DateTimeOffset.UtcNow,[]));
+        });
+        var identity=new AgentIdentity(original.Self.OrganizationUserId.ToString(),"Developer",null,"game-engineer",null,[],null,null,null);
+        Guid eventId=Guid.NewGuid();
+        for(int revision=1;revision<=3;revision++)
+        {
+            var host=new CSweet.Agent.Testing.AgentTestHost(new SoftwareDeveloperAgent(factory),runtime,identity,Guid.Empty.ToString(),original.Self.AgentInstallationId.ToString());
+            Assert.True((await host.ApplyConfigurationAsync(new(original.Self.AgentInstallationId,"1.0",new Dictionary<string,JsonElement>{
+                ["llmProviderId"]=JsonSerializer.SerializeToElement(Guid.NewGuid()),["llmModel"]=JsonSerializer.SerializeToElement("test")},["llmProviderId","llmModel"],1,"test"))).Succeeded);
+            var turn=original.Transcript[0];var data=System.Text.Json.Nodes.JsonNode.Parse(turn.Artifact!.Payload.GetRawText())!.AsObject();
+            int current=Math.Min(revision,2);
+            data["effortBasis"]=new string('a',64);
+            data["PlanningRevision"]=current;
+            data["RequestFingerprint"]="revision-"+current;
+            data["WorkItems"]![0]!["AssignmentDecisionFingerprint"]="assignment-"+current;
+            if(changeScope && current==2)data["WorkItems"]![0]!["Title"]="Build a different feature";
+            var input=turn.Artifact with {Key="revision-"+current,Digest="digest-"+current,Payload=JsonSerializer.SerializeToElement(data)};
+            var result=await host.DeliverCoordinationTurnAsync(original with {Transcript=[turn with {Artifact=input}]}, revision==1?Guid.NewGuid():eventId);
+            Assert.True(result.Succeeded,result.Error);
+            Assert.Equal(input.Key,answer!.Key);
+            Assert.Equal(current,answer.Payload.GetProperty("PlanningRevision").GetInt32());
+            Assert.Equal(5,answer.Payload.GetProperty("Estimates")[0].GetProperty("EstimatePoints").GetInt32());
+        }
+        Assert.Equal(changeScope?2:1,factory.Effort);
+        Assert.Equal(changeScope?0:1,factory.Notes);
+    }
+
     [Theory]
     [InlineData("game-engineer")]
     [InlineData("software-developer")]
@@ -82,11 +121,16 @@ public sealed class ProductionEstimationTests
     }
     private sealed class EstimateFactory:IAgentLlmClientFactory
     {
-        public Task<IChatClient> CreateChatClientAsync(AgentLlmSelection selection,CancellationToken ct=default)=>Task.FromResult<IChatClient>(new Client());
-        private sealed class Client:IChatClient
+        public int Effort,Notes;
+        public Task<IChatClient> CreateChatClientAsync(AgentLlmSelection selection,CancellationToken ct=default)=>Task.FromResult<IChatClient>(new Client(this));
+        private sealed class Client(EstimateFactory owner):IChatClient
         {
-            public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages,ChatOptions? options=null,CancellationToken cancellationToken=default)=>Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant,
+            public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages,ChatOptions? options=null,CancellationToken cancellationToken=default)
+            {
+                if(messages.First().Text!.StartsWith("Review technical prerequisites"))owner.Notes++;else owner.Effort++;
+                return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant,
                 "{\"estimates\":[{\"points\":5,\"confidence\":\"medium\",\"rationale\":\"Interaction and verification work\"}],\"availableCapacity\":3,\"assumptions\":[\"The proposed integration uses the existing tooling\"],\"blockers\":[]}")));
+            }
             public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages,ChatOptions? options=null,CancellationToken cancellationToken=default)=>throw new NotSupportedException();
             public object? GetService(Type serviceType,object? serviceKey=null)=>null;
             public void Dispose(){}
