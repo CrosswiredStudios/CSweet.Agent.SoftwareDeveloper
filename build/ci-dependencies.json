@@ -2,6 +2,7 @@
   "schemaVersion": 1,
   "packages": {
     "CSweet.Agent.SDK": {
+      "5.54.1": { "commit": "7971dff357e9612a63efaaef602c895413839475" },
       "5.54.0": { "commit": "3b10fde0d6dbaef8021c63d9f3f6266311eed7bc" },
       "5.52.1": { "commit": "2c71ca91ca17b728864ca3378ef81f39b88bde7f" },
       "5.52.0": { "commit": "3d455496f8cc4cb6fad16399cd1bddff7ca221f6" },
