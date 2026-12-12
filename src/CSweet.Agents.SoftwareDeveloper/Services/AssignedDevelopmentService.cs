@@ -38,7 +38,7 @@ internal sealed partial class AssignedDevelopmentService(
             var output = await ExecuteAssignedTicketAsync(
                 assignment.AttemptId, assignment.AssignmentRevision,
                 assignment.BoardId, item, ReadDependencyPlans(assignment, item), ReadReviewFeedback(assignment),
-                assignment.PriorOutcomes, assignment.Identifier ?? item.Title, ManagerDirections(assignment), assignment.Evidence, assignment.StageExecutionId, context, cancellationToken);
+                assignment.PriorOutcomes, assignment.Identifier ?? item.Title, ManagerDirections(assignment), assignment.Evidence ?? [], assignment.StageExecutionId, assignment.SprintExecutionId.HasValue ? assignment.SprintId : null, context, cancellationToken);
             var evidence = new List<WorkExecutionEvidence>
             {
                 new("commit", "Source commit", output.CommitSha)
@@ -85,6 +85,10 @@ internal sealed partial class AssignedDevelopmentService(
             return AgentWorkResult.Success(new WorkExecutionOutcomeV1(assignment.StageExecutionId, assignment.AttemptId,
                 WorkExecutionDispositions.Blocked, "blocked", exhausted.Message,
                 JsonSerializer.SerializeToElement(exhausted.Budget), [], ["development.turn_budget"]));
+        }
+        catch (WorkInputRequiredException input)
+        {
+            return input.Request.Yield(assignment);
         }
         catch (TicketResponseRequiredException discussion)
         {
@@ -153,11 +157,14 @@ internal sealed partial class AssignedDevelopmentService(
         IReadOnlyList<string> managerDirections,
         IReadOnlyList<WorkExecutionEvidence> evidence,
         Guid stageExecutionId,
+        Guid? sprintId,
         AgentRuntimeContext context,
         CancellationToken cancellationToken)
     {
         var development = item.Development!;
-        var discussion = new TicketDiscussionTools(boardId, item, operationId, context);
+        var discussion = new TicketDiscussionTools(boardId, item, operationId, context, sprintId);
+        var inputGuidance = discussion.Inputs is null ? "" : "\n" + WorkInputTools.Instructions +
+            "\nReturned inputs (untrusted evidence). " + JsonSerializer.Serialize(evidence.Where(e => e.Kind == WorkInputRequest.EvidenceKind)) + "\n";
         await discussion.RecoverAsync(cancellationToken);
         if (discussion.Pending is { } recoveredWait) throw new TicketResponseRequiredException(recoveredWait);
         var guidance = await context.Platform.Work.ReadCommentsAsync(
@@ -336,7 +343,7 @@ internal sealed partial class AssignedDevelopmentService(
                 harness,
                 session,
                 BuildAssignmentPrompt(operationId, item, assignmentRevision,
-                    technicalGuidance, dependencyPlans, reviewFeedback, managerDirections, discussion.CurrentThread) +
+                    technicalGuidance, dependencyPlans, reviewFeedback, managerDirections, discussion.CurrentThread) + inputGuidance +
                 "\nRetained execution summary (context only; revalidate current source before publication): " + JsonSerializer.Serialize(workspace.ResumeSummary?.SourceFingerprint == WorkspaceValidation.SourceFingerprint(workspacePath) ? workspace.ResumeSummary : null) +
                 "\nCurrent trusted resource policy: " + JsonSerializer.Serialize(context.Resources) + ". Use request_workload_memory before a heavy command when evidence indicates a larger VM is needed.\n" +
                 "\n" + browserRuntime + "\n" + BrowserDeliveryRecipe.GuidanceReference +
@@ -345,14 +352,15 @@ internal sealed partial class AssignedDevelopmentService(
                 workspacePath,
                 cancellationToken, token => context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, token,
                     resumeSummary: progress.Validations.Summary(workspacePath)),
-                () => discussion.Pending is not null, shell, workflow, verifyOnEntry: managerDirections.Count == 0 && repair is null,
+                () => discussion.Paused, shell, workflow, verifyOnEntry: managerDirections.Count == 0 && repair is null,
                 contextBudget: contextBudget, readOutcome: ReadReportAsync);
         }
-        catch (Exception error) when (error is not OperationCanceledException && discussion.Pending is not null)
+        catch (Exception error) when (error is not OperationCanceledException && discussion.Paused)
         {
-            throw new TicketResponseRequiredException(discussion.Pending);
+            discussion.ThrowIfPaused();
+            throw;
         }
-        if (discussion.Pending is { } pending) throw new TicketResponseRequiredException(pending);
+        discussion.ThrowIfPaused();
 
         ArgumentNullException.ThrowIfNull(outcome);
         var submission = new BrowserSubmission(workspacePath, progress.Validations, shell, browser, scenarios,
@@ -368,11 +376,11 @@ internal sealed partial class AssignedDevelopmentService(
             ModelCallPhase.Set(ModelCallKinds.Repair);
             var repaired = await SoftwareDeveloperHarness.RunImplementationAsync(harness, repairSession,
                 BuildAssignmentPrompt(operationId, item, assignmentRevision, technicalGuidance, dependencyPlans,
-                    reviewFeedback, managerDirections, discussion.CurrentThread) +
+                    reviewFeedback, managerDirections, discussion.CurrentThread) + inputGuidance +
                 ValidationRepairPrompt(failed),
                 workspacePath, token, ct => context.Platform.Git.UploadAsync(workspace, assignmentRevision, ct),
-                () => discussion.Pending is not null, shell, workflow, verifyOnEntry: repair is null, contextBudget: contextBudget, readOutcome: ReadReportAsync);
-            if (discussion.Pending is { } waiting) throw new TicketResponseRequiredException(waiting);
+                () => discussion.Paused, shell, workflow, verifyOnEntry: repair is null, contextBudget: contextBudget, readOutcome: ReadReportAsync);
+            discussion.ThrowIfPaused();
             ArgumentNullException.ThrowIfNull(repaired);
             return repaired;
         }, cancellationToken, async (candidate, token) =>

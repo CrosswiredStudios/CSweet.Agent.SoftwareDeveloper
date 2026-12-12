@@ -1,11 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <Version>2.6.21</Version>
+    <Version>2.6.22</Version>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="CSweet.Agent.SDK" Version="5.52.1" Condition="'$(UseLocalCSweetAgentSdk)' != 'true'" />
+    <PackageReference Include="CSweet.Agent.SDK" Version="5.54.0" Condition="'$(UseLocalCSweetAgentSdk)' != 'true'" />
     <PackageReference Include="CSweet.Memory.Broker" Version="0.5.0" />
     <PackageReference Include="CSweet.WorkManagement.Contracts" Version="5.13.0" Condition="'$(UseLocalCSweetWorkManagementContracts)' != 'true'" />
     <PackageReference Include="Microsoft.Agents.AI.Harness" Version="1.28.0" />
