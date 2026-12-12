@@ -16,6 +16,10 @@ internal sealed record ExecutionBudget
     public int LastImprovementTurn { get; init; }
     public bool Extended { get; init; }
     public bool ActionCorrectionOffered { get; init; }
+    public bool OutputRecoveryUsed { get; init; }
+    public string? StoppedOutputCode { get; init; }
+    public string? StoppedCheckpoint { get; init; }
+    public string[] RecentEdits { get; init; } = [];
     public string? ObservationSource { get; init; }
     public string[] Observations { get; init; } = [];
     public Dictionary<string, int> FailureCounts { get; init; } = new(StringComparer.Ordinal);
@@ -35,7 +39,26 @@ internal sealed partial class DevelopmentWorkflow
     {
         if (Budget.Attempt == attempt) return;
         // A new authorized attempt may repair a stopped assignment. Keep its evidence and lifetime spend.
-        Budget = Budget with { Attempt = attempt, Turns = 0, LastImprovementTurn = 0, Extended = false, ActionCorrectionOffered = false };
+        Budget = Budget with { Attempt = attempt, Turns = 0, LastImprovementTurn = 0, Extended = false, ActionCorrectionOffered = false,
+            OutputRecoveryUsed = false, StoppedOutputCode = null, StoppedCheckpoint = null };
+    }
+
+    internal string? SavedCheckpoint { get; set; }
+
+    private bool CanExtend => !Budget.Extended && Budget.Turns == BaseTurns && Budget.LastImprovementTurn >= BaseTurns - 1;
+
+    internal async Task ReserveOutputRecoveryAsync(string code, bool canContinue, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var resume = canContinue && !Budget.OutputRecoveryUsed &&
+            (Budget.Turns < BaseTurns || Budget.Extended && Budget.Turns < MaximumTurns || CanExtend);
+        // Personal tasks have no assignment attempt ID. Keep their recovery spend but let
+        // their own repair controller authorize subsequent work on the retained plan.
+        var stopped = !resume && Budget.Attempt != Guid.Empty;
+        Budget = Budget with { OutputRecoveryUsed = true, StoppedOutputCode = stopped ? code : null,
+            StoppedCheckpoint = stopped ? SavedCheckpoint : null };
+        await SaveAsync(token);
+        if (!resume) throw new IncompleteGenerationException(code, SavedCheckpoint);
     }
 
     internal async Task<bool> TryOfferActionCorrectionAsync(CancellationToken token)
@@ -55,10 +78,13 @@ internal sealed partial class DevelopmentWorkflow
 
     internal async Task BeginTurnAsync(CancellationToken token, bool reportCorrection = false)
     {
+        token.ThrowIfCancellationRequested();
+        if (Budget.StoppedOutputCode is { } code)
+            throw new IncompleteGenerationException(code, Budget.StoppedCheckpoint);
         // A report submitted on the last work turn still gets its single metered correction.
         if (!reportCorrection && Budget.Turns >= BaseTurns)
         {
-            if (!Budget.Extended && Budget.Turns == BaseTurns && Budget.LastImprovementTurn >= BaseTurns - 1)
+            if (CanExtend)
                 Budget = Budget with { Extended = true };
             if (!Budget.Extended || Budget.Turns >= MaximumTurns)
                 throw new DevelopmentBudgetException(Budget, Plan);

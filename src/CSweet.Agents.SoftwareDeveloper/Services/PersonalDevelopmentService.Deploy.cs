@@ -121,6 +121,7 @@ internal sealed partial class PersonalDevelopmentService
                 using var client = await _chatClients.CreateAsync(context, ct, ModelCallKinds.Implementation);
                 var workflow = await DevelopmentWorkflow.LoadAsync(root,
                     $"development/execution/{workspace.WorkspaceId:N}/{planTask?.Id ?? item.Id:N}/{planTask?.Revision ?? 0}", item.Id, context, ct);
+                workflow.CurrentReceipts = () => progress.Validations.Summary(root);
                 shell.AfterCommand = workflow.ObserveCommandAsync;
                 workflow.VerifyPlannedSteps = (execution, focused, token) => PlannedVerification.RunAsync(execution, root, progress, shell,
                     ct => context.Platform.Git.UploadCheckpointAsync(workspace, 1, ct,
@@ -172,7 +173,8 @@ For a negative-path test, make the enclosing validation command exit 0 when the 
 induced child-process failure as a failed validation when the enclosing test passed.
 Include README instructions and test coverage for the requested behavior. The platform handles deployment.
 {{WorkspaceValidation.Guidance}}
-""", root, ct, token => context.Platform.Git.UploadAsync(workspace, 1, token), shell: shell, workflow: workflow,
+""", root, ct, token => context.Platform.Git.UploadCheckpointAsync(workspace, 1, token,
+                            resumeSummary: progress.Validations.Summary(root)), shell: shell, workflow: workflow,
                         contextBudget: contextBudget);
 
                     DevelopmentWorkspaceService.ValidateMetadataPath(root);
@@ -495,6 +497,10 @@ PY
             }
         }
         catch (OperationCanceledException) { throw; }
+        catch (IncompleteGenerationException error)
+        {
+            return PersonalTodoResult.Blocked(error.Message);
+        }
         catch (DevelopmentBudgetException error)
         {
             return PersonalTodoResult.Blocked(error.Message);

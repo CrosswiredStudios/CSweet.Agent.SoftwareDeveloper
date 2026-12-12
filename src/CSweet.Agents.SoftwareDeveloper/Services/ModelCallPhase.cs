@@ -13,6 +13,7 @@ internal static class ModelCallKinds
     internal const string Finalization = "development-finalization";
     internal const string Repair = "development-repair";
     internal const string ContextRecovery = "development-context-recovery";
+    internal const string OutputRecovery = "development-output-recovery";
     internal const string ProgressRecovery = "development-progress-recovery";
     internal const string TransportRecovery = "development-transport-recovery";
     internal const string Planning = "development-planning";
