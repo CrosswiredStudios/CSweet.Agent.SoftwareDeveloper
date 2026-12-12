@@ -40,6 +40,9 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     public Task Assigned_developer_continues_only_on_verified_progress(string mode) => RunAssignedAsync(true, mode);
 
     [Fact, Trait("Category", "AgentHarness")]
+    public Task Work_input_question_pauses_before_publication() => RunAssignedAsync(true, "work-input");
+
+    [Fact, Trait("Category", "AgentHarness")]
     public Task Assigned_developer_resumes_after_the_inner_tool_iteration_limit() => RunAssignedAsync(true, "tool-limit");
 
     [Fact, Trait("Category", "AgentHarness")]
@@ -386,7 +389,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             AssignmentRevision = delivery?.AssignmentRevision ?? 1, Evidence = delivery?.Evidence ?? [], PriorOutcomes = [], Item = JsonSerializer.SerializeToElement(new {}),
             Input = JsonSerializer.SerializeToElement(new { allowedOutcomeCodes = new[] { "code-published", "blocked" } })
         };
-        if (delivery is not null && mode == "timeout-repaired") assignment = delivery;
+        if (delivery is not null && mode is "timeout-repaired" or "work-input") assignment = delivery;
         if (mode == "correct-finding-report" || mode?.StartsWith("review-", StringComparison.Ordinal) == true)
         {
             var reviewed = new string('b', 40);
@@ -508,6 +511,17 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             try { result = await host.ExecuteCapabilityAsync(WorkManagementCapabilityNames.ExecutionRun, assignment); }
             finally { output.WriteLine(model.LastCheck); }
             report?.Invoke(result);
+            if (mode == "work-input")
+            {
+                Assert.True(result.Succeeded, result.Error);
+                Assert.Empty(publications);
+                var paused = result.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
+                Assert.Equal(assignment.AttemptId, paused.AttemptId);
+                Assert.Equal(WorkInputRequest.OutcomeCode, paused.OutcomeCode);
+                Assert.Equal(new WorkInputRequest(null, false, "Which input format was approved?"),
+                    paused.Output.Deserialize<WorkInputRequest>(Web));
+                return;
+            }
             if (namedScenario)
             {
                 Assert.True(result.Succeeded, result.Error);
@@ -872,6 +886,13 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
                 yield return new(ChatRole.Assistant, [action]); yield break;
             }
+            if (mode == "work-input")
+            {
+                Assert.Contains(options!.Tools!.OfType<AIFunction>(), x => x.Name == "request_work_input");
+                if (calls == 1) yield return new(ChatRole.Assistant, [Call("request_work_input", new { question = "Which input format was approved?" })]);
+                else yield return new(ChatRole.Assistant, "Waiting for the requested input.");
+                yield break;
+            }
             if (mode == "no-plan") { yield return new(ChatRole.Assistant, "I will start shortly"); yield break; }
             if (options?.Tools is not { Count: > 0 }) ToolFreeCalls++;
             var iterationCap = SoftwareDeveloperHarness.MaximumIterationsPerRequest;
@@ -1204,6 +1225,16 @@ public sealed class ReviewProofIncident
         var mode = checkpoint is null ? "review-replaced-argument" : "review-repaired-pair";
         await new ShatterpointExecutionTests(output).RunAssignedAsync(true, mode, delivery, r => result = r,
             checkpoint, archive => checkpoint = archive);
+        return Assert.IsType<AgentWorkResult>(result);
+    }
+}
+
+public sealed class WorkInputIncident
+{
+    public async Task<AgentWorkResult> ExecuteAsync(WorkExecutionAssignment delivery, ITestOutputHelper output)
+    {
+        AgentWorkResult? result = null;
+        await new ShatterpointExecutionTests(output).RunAssignedAsync(true, "work-input", delivery, r => result = r);
         return Assert.IsType<AgentWorkResult>(result);
     }
 }

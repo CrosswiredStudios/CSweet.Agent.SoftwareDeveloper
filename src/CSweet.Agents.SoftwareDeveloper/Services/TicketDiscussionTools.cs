@@ -7,8 +7,16 @@ using TicketConversations;
 
 namespace CSweet.Agents.SoftwareDeveloper;
 
-internal sealed class TicketDiscussionTools(Guid boardId, WorkItem item, Guid attemptId, AgentRuntimeContext context)
+internal sealed class TicketDiscussionTools(Guid boardId, WorkItem item, Guid attemptId, AgentRuntimeContext context, Guid? sprintId = null)
 {
+    internal WorkInputTools? Inputs { get; } = sprintId is { } sprint ? new(boardId, item.Id, sprint, context) : null;
+    internal bool Paused => Pending is not null || Inputs?.Pending is not null;
+    internal void ThrowIfPaused()
+    {
+        if (Inputs?.Pending is { } input) throw new WorkInputRequiredException(input);
+        if (Pending is { } wait) throw new TicketResponseRequiredException(wait);
+    }
+
     internal Discussion.ResponseWait? Pending { get; private set; }
     internal IReadOnlyList<WorkItemComment> CurrentThread { get; private set; } = [];
     private readonly SemaphoreSlim _toolGate = new(1, 1);
@@ -22,7 +30,7 @@ internal sealed class TicketDiscussionTools(Guid boardId, WorkItem item, Guid at
         await _toolGate.WaitAsync(token);
         try
         {
-            if (Pending is { } wait) throw new TicketResponseRequiredException(wait);
+            ThrowIfPaused();
             return await next(invocation, token);
         }
         finally { _toolGate.Release(); }
@@ -48,6 +56,8 @@ internal sealed class TicketDiscussionTools(Guid boardId, WorkItem item, Guid at
         options.ChatOptions.Tools.Add(AIFunctionFactory.Create(ReadThreadAsync, "read_ticket_discussion"));
         options.ChatOptions.Tools.Add(AIFunctionFactory.Create(RequestResponseAsync, "request_ticket_response"));
         options.ChatOptions.Tools.Add(AIFunctionFactory.Create(RequestRevisionAsync, "request_ticket_revision"));
+        if (Inputs is not null)
+            foreach (var tool in Inputs.Tools()) options.ChatOptions.Tools.Add(tool);
         return options;
     }
 
@@ -118,4 +128,9 @@ internal sealed class TicketResponseRequiredException(Discussion.ResponseWait wa
     : Exception($"Waiting for a teammate's clarification on ticket question {wait.CommentId:D}, revision {wait.CommentRevision}.")
 {
     internal Discussion.ResponseWait Wait { get; } = wait;
+}
+
+internal sealed class WorkInputRequiredException(WorkInputRequest request) : Exception("This assignment needs input.")
+{
+    internal WorkInputRequest Request { get; } = request;
 }
