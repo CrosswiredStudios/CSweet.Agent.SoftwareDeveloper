@@ -16,6 +16,7 @@ public sealed class ManifestTests
         var agent = new SoftwareDeveloperAgent();
 
         Assert.Equal(agent.AgentId, manifest.Id);
+        Assert.Equal("2.6.24", agent.Version);
         Assert.Equal(agent.Version, manifest.Version);
         Assert.Contains(SoftwareDeveloperProfile.PrimaryCapability, manifest.Capabilities);
         Assert.Contains(WorkManagementCapabilityNames.ExecutionRun, manifest.Capabilities);

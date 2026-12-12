@@ -80,6 +80,14 @@ internal sealed partial class AssignedDevelopmentService(
             return AgentWorkResult.Failure("The platform connection was interrupted. Retained source can resume on retry.",
                 "runtime.transport", retryable: true);
         }
+        catch (IncompleteGenerationException failure)
+        {
+            return AgentWorkResult.Success(new WorkExecutionOutcomeV1(assignment.StageExecutionId, assignment.AttemptId,
+                WorkExecutionDispositions.Blocked, "blocked", failure.Message,
+                JsonSerializer.SerializeToElement(new { checkpoint = failure.Checkpoint, assignment.AssignmentRevision }, JsonSerializerOptions.Web),
+                failure.Checkpoint is { } digest ? [new("checkpoint", "Retained developer workspace", digest)] : [],
+                [failure.Code]));
+        }
         catch (DevelopmentBudgetException exhausted)
         {
             return AgentWorkResult.Success(new WorkExecutionOutcomeV1(assignment.StageExecutionId, assignment.AttemptId,
@@ -259,6 +267,12 @@ internal sealed partial class AssignedDevelopmentService(
         var workflow = await DevelopmentWorkflow.LoadAsync(workspacePath,
             $"development/execution/{workspace.WorkspaceId:N}/{assignmentRevision}/{item.PlanningRevision}", item.Id, context, cancellationToken);
         workflow.CurrentReceipts = () => progress.Validations.Summary(workspacePath);
+        async Task SaveSourceAsync(CancellationToken token)
+        {
+            var receipt = await context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, token,
+                resumeSummary: progress.Validations.Summary(workspacePath));
+            workflow.SavedCheckpoint = receipt.Digest;
+        }
         workflow.BindAttempt(operationId);
         if (workspace.ResumeSummary is { } resumed && resumed.SourceFingerprint == WorkspaceValidation.SourceFingerprint(workspacePath))
             workflow.ReconcileVerifiedChecks(resumed);
@@ -349,9 +363,7 @@ internal sealed partial class AssignedDevelopmentService(
                 "\n" + browserRuntime + "\n" + BrowserDeliveryRecipe.GuidanceReference +
                 "\n" + BrowserSmokeCheck.AssignmentNote(item) +
                 "\n" + BrowserScenarioCheck.AssignmentNote(item) + (actions is null ? "" : "\n" + ActionVerification.Guidance),
-                workspacePath,
-                cancellationToken, token => context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, token,
-                    resumeSummary: progress.Validations.Summary(workspacePath)),
+                workspacePath, cancellationToken, SaveSourceAsync,
                 () => discussion.Paused, shell, workflow, verifyOnEntry: managerDirections.Count == 0 && repair is null,
                 contextBudget: contextBudget, readOutcome: ReadReportAsync);
         }
@@ -378,7 +390,7 @@ internal sealed partial class AssignedDevelopmentService(
                 BuildAssignmentPrompt(operationId, item, assignmentRevision, technicalGuidance, dependencyPlans,
                     reviewFeedback, managerDirections, discussion.CurrentThread) + inputGuidance +
                 ValidationRepairPrompt(failed),
-                workspacePath, token, ct => context.Platform.Git.UploadAsync(workspace, assignmentRevision, ct),
+                workspacePath, token, SaveSourceAsync,
                 () => discussion.Paused, shell, workflow, verifyOnEntry: repair is null, contextBudget: contextBudget, readOutcome: ReadReportAsync);
             discussion.ThrowIfPaused();
             ArgumentNullException.ThrowIfNull(repaired);

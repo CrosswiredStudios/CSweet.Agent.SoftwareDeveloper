@@ -23,6 +23,31 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     private static T Empty<T>() => JsonSerializer.Deserialize<T>("{}", Web)!;
 
     [Theory, Trait("Category", "AgentHarness")]
+    [InlineData("incomplete-recover")]
+    [InlineData("incomplete-repeat")]
+    [InlineData("incomplete-loop")]
+    [InlineData("incomplete-broker")]
+    public Task Incomplete_generation_resumes_once_from_saved_edits_or_blocks_with_evidence(string mode) =>
+        RunAssignedAsync(true, mode);
+
+    [Fact, Trait("Category", "AgentHarness")]
+    public Task Completed_exchange_retains_source_and_decision_in_the_next_model_request() =>
+        RunAssignedAsync(true, "compact-history");
+
+    private sealed class LiveRecoveryFactAttribute : FactAttribute
+    {
+        public LiveRecoveryFactAttribute()
+        {
+            if (TestModelEndpoint.FromEnvironment("CSWEET_RECOVERY") is null)
+                Skip = "Set CSWEET_RECOVERY_URL and CSWEET_RECOVERY_MODEL to exercise the recovery prompt.";
+        }
+    }
+
+    [LiveRecoveryFact, Trait("Category", "AgentHarness")]
+    public Task Live_developer_inspects_retained_source_after_incomplete_generation() =>
+        RunAssignedAsync(true, "incomplete-live");
+
+    [Theory, Trait("Category", "AgentHarness")]
     [InlineData("timeout-repaired")]
     [InlineData("timeout-still-broken")]
     public Task Retried_verifier_requires_diagnosis_and_real_verification(string mode) => RunAssignedAsync(false, mode);
@@ -431,6 +456,12 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 save?.Invoke(r.Archive!);
                 if (invoice is not null) invoice.Snapshot = r.Archive!;
                 var digest = Convert.ToHexStringLower(SHA256.HashData(r.Archive!));
+                if (mode?.StartsWith("incomplete-", StringComparison.Ordinal) == true)
+                {
+                    using var archive = new ZipArchive(new MemoryStream(r.Archive!));
+                    using var reader = new StreamReader(archive.GetEntry(module)!.Open());
+                    savedFinalBatch = reader.ReadToEnd().Contains("def create_player", StringComparison.Ordinal);
+                }
                 if (mode == "empty-stop")
                 {
                     using var archive = new ZipArchive(new MemoryStream(r.Archive!));
@@ -667,6 +698,39 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             }
             Assert.True(result.Succeeded, result.Error);
             var outcome = result.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
+            if (mode?.StartsWith("incomplete-", StringComparison.Ordinal) == true)
+            {
+                var plan = states.Values.Single(s => s.SchemaId == "software-development.execution-plan")
+                    .Payload.Deserialize<ExecutionPlan>(Web)!;
+                Assert.True(plan.Budget!.OutputRecoveryUsed, outcome.Summary);
+                Assert.Equal(2, plan.Budget.Turns);
+                Assert.True(model.ResumedWithSavedBatch, outcome.Summary);
+                Assert.False(File.Exists(Path.Combine(root, "partial-tool.txt")));
+                Assert.Contains(module, plan.Budget.RecentEdits);
+                if (mode == "incomplete-repeat")
+                {
+                    Assert.Equal(WorkExecutionDispositions.Blocked, outcome.Disposition);
+                    Assert.Equal(GenerationGuard.Length, Assert.Single(outcome.Diagnostics));
+                    Assert.Equal(saves.Last().Digest, Assert.Single(outcome.Evidence).Value);
+                    Assert.Empty(publications);
+                    var calls = model.Calls;
+                    var restarted = new AgentTestHost(new SoftwareDeveloperAgent(model), runtime, installationId: installation.ToString());
+                    Assert.True((await restarted.ApplyConfigurationAsync(new(installation, "1.0", settings, settings.Keys.ToArray(), 1, "fixture"))).Succeeded);
+                    var replay = await restarted.ExecuteCapabilityAsync(WorkManagementCapabilityNames.ExecutionRun, assignment);
+                    var blocked = replay.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
+                    Assert.Equal(outcome.AttemptId, blocked.AttemptId);
+                    Assert.Equal(Assert.Single(outcome.Evidence), Assert.Single(blocked.Evidence));
+                    Assert.Equal(calls, model.Calls);
+                    Assert.Empty(publications);
+                }
+                else
+                {
+                    Assert.Equal("code-published", outcome.OutcomeCode);
+                    Assert.True(Assert.Single(Assert.Single(publications).Validations!).Succeeded);
+                    Assert.Equal(1, model.Submissions);
+                }
+                return;
+            }
             if (mode?.StartsWith("review-", StringComparison.Ordinal) == true)
             {
                 if (mode == "review-replaced-argument")
@@ -776,7 +840,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             }
             var validation = Assert.Single(Assert.Single(publications).Validations!);
             Assert.True(validation.Command == command && validation.Succeeded && validation.ExitCode == 0);
-            if (mode is "record-export" or "large-read" or "line-zero" or "stale-line" or "queue-cleared") return; // The single publication carries the successful check.
+            if (mode is "record-export" or "large-read" or "line-zero" or "stale-line" or "queue-cleared" or "compact-history") return; // The single publication carries the successful check.
             if (mode is "tool-limit" or "empty-stop")
             {
                 if (mode == "empty-stop")
@@ -902,6 +966,102 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     new { requirement = "Inspect modules", verification = "Inspect project metadata" },
                     new { requirement = "Connect scene to player", verification = command },
                     new { requirement = "Deliver checked module", verification = "Verify saved receipt" } } });
+            else if (mode == "compact-history")
+            {
+                if (calls == 2)
+                {
+                    yield return new(ChatRole.Assistant, [new TextReasoningContent(new string('x', 4000)),
+                        new TextContent("Preserve the public signature."), Call("file_access_read", new { fileName = module })]);
+                    yield break;
+                }
+                if (calls == 3) action = Call("file_access_read", new { fileName = scene });
+                else if (calls == 4) action = Call("file_access_read_lines", new { fileName = scene, startLine = 3, endLine = 4 });
+                else if (calls == 5)
+                {
+                    var history = string.Join("\n", messages.Select(m => m.Text));
+                    Assert.Contains("Preserve the public signature.", history);
+                    Assert.Contains("# initial module", history);
+                    var contents = messages.SelectMany(m => m.Contents).ToArray();
+                    Assert.DoesNotContain(contents, c => c is TextReasoningContent or
+                        FunctionCallContent { CallId: "action-2" } or FunctionResultContent { CallId: "action-2" });
+                    Assert.Contains(contents, c => c is FunctionResultContent { CallId: "action-3" });
+                    Assert.Contains(contents, c => c is FunctionCallContent { CallId: "action-4" });
+                    action = Write(module, "def create_player(): return 1\n");
+                }
+                else if (calls == 6) action = Call("execute_workspace_command", new { command });
+                else if (calls == 7) action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
+                    summary = "Verified retained signature", changedFiles = new[] { module }, validations = new[] { new { command } }
+                }));
+                else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
+            }
+            else if (mode?.StartsWith("incomplete-", StringComparison.Ordinal) == true)
+            {
+                if (calls == 2)
+                {
+                    yield return new(ChatRole.Assistant, [new TextReasoningContent("obsolete reasoning"),
+                        Write(module, "def create_player(): return 1\n")]);
+                    yield break;
+                }
+                if (calls == 3)
+                {
+                    if (mode == "incomplete-broker")
+                        throw new PlatformCapabilityException(PlatformCapabilities.LlmChatStream,
+                            PlatformCapabilityErrorCode.Unavailable, "Incomplete generation.", failureCode: GenerationGuard.Length, retryable: false);
+                    if (mode == "incomplete-loop")
+                    {
+                        for (var i = 0; i < 50; i++)
+                            yield return new(ChatRole.Assistant, [new TextReasoningContent(string.Concat(Enumerable.Repeat("same loop ", 64)))]);
+                        throw new InvalidOperationException("The reasoning loop was not interrupted.");
+                    }
+                    yield return new(ChatRole.Assistant, [Write("partial-tool.txt", "never execute")]);
+                    yield return new(ChatRole.Assistant, "") { FinishReason = ChatFinishReason.Length };
+                    yield break;
+                }
+                if (calls == 4)
+                {
+                    var resume = string.Join("\n", messages.Select(m => m.Text));
+                    Assert.Contains("Connect scene and player modules", resume);
+                    Assert.Contains("Inspect modules", resume);
+                    Assert.Contains(module, resume);
+                    Assert.DoesNotContain(messages.SelectMany(m => m.Contents), c => c is TextReasoningContent or FunctionCallContent);
+                    Assert.Equal(ModelCallKinds.OutputRecovery, ModelCallPhase.Current);
+                    ResumedWithSavedBatch = finalBatchSaved();
+                    if (mode == "incomplete-live")
+                    {
+                        // Use the actual recovery prompt. Expose only read tools and execute the
+                        // chosen inspection through the harness, never model-authored shell input.
+                        using var model = TestModelEndpoint.FromEnvironment("CSWEET_RECOVERY")!.CreateChatClient();
+                        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        deadline.CancelAfter(TimeSpan.FromMinutes(3));
+                        var inspection = options!.Clone();
+                        inspection.Tools = [.. options.Tools!.Where(t => t.Name is "file_access_read" or "file_access_read_lines")];
+                        inspection.MaxOutputTokens = 8192;
+                        var reply = await model.GetResponseAsync(messages, inspection, deadline.Token);
+                        Assert.NotEqual(ChatFinishReason.Length, reply.FinishReason);
+                        var read = reply.Messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>().First();
+                        Assert.True(read.Name is "file_access_read" or "file_access_read_lines");
+                        Assert.Equal(module, read.Arguments!["fileName"]!.ToString());
+                        yield return new(ChatRole.Assistant, [read]);
+                        yield break;
+                    }
+                    if (mode == "incomplete-repeat")
+                        throw new PlatformCapabilityException(PlatformCapabilities.LlmChatStream,
+                            PlatformCapabilityErrorCode.Unavailable, "Incomplete generation.", failureCode: GenerationGuard.Length, retryable: false);
+                    action = Call("execute_workspace_command", new { command });
+                }
+                else if (calls == 5 && mode == "incomplete-live")
+                {
+                    Assert.Contains("def create_player(): return 1", observed);
+                    action = Call("execute_workspace_command", new { command });
+                }
+                else if (calls == (mode == "incomplete-live" ? 6 : 5))
+                {
+                    Submissions++;
+                    action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new { summary = "Verified retained module",
+                        changedFiles = new[] { module }, validations = new[] { new { command } } }));
+                }
+                else { yield return new(ChatRole.Assistant, "Complete"); yield break; }
+            }
             else if (mode == "pre-review-required" || mode?.StartsWith("scenario-", StringComparison.Ordinal) == true)
             {
                 if (calls >= 4 && calls % 2 == 0) { yield return new(ChatRole.Assistant, "Submitted"); yield break; }

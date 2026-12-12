@@ -12,6 +12,39 @@ public sealed class DevelopmentWorkflowTests
         new("Implement fixed playfield", "Required Chromium runtime check"), new("Publish verified source", "Executed receipts")];
 
     [Fact]
+    public async Task New_authorized_attempt_can_resume_without_resetting_total_spend()
+    {
+        using var workspace = new TemporaryWorkspace();
+        var workflow = new DevelopmentWorkflow(workspace.Root);
+        workflow.BindAttempt(Guid.NewGuid());
+        await workflow.BeginTurnAsync(default);
+        await workflow.ReserveOutputRecoveryAsync(GenerationGuard.Length, true, default);
+        await workflow.BeginTurnAsync(default);
+        await Assert.ThrowsAsync<IncompleteGenerationException>(() =>
+            workflow.ReserveOutputRecoveryAsync(GenerationGuard.Length, true, default));
+        workflow.BindAttempt(workflow.Budget.Attempt);
+        await Assert.ThrowsAsync<IncompleteGenerationException>(() => workflow.BeginTurnAsync(default));
+        workflow.BindAttempt(Guid.NewGuid());
+        await workflow.BeginTurnAsync(default);
+        Assert.Equal(3, workflow.Budget.TotalTurns);
+        Assert.Equal(1, workflow.Budget.Turns);
+        Assert.False(workflow.Budget.OutputRecoveryUsed);
+    }
+
+    [Fact]
+    public async Task Long_unique_reasoning_and_repetitive_source_are_allowed()
+    {
+        var unique = string.Join(" ", Enumerable.Range(0, 16_384));
+        var source = new string('x', 50_000);
+        var reply = new ChatResponse(new ChatMessage(ChatRole.Assistant,
+            [new TextReasoningContent(unique), new TextContent(source)]));
+        var result = await GenerationGuard.Observe(reply.ToChatResponseUpdates().ToAsyncEnumerable(), default)
+            .ToChatResponseAsync();
+        Assert.Equal(source, result.Text);
+        Assert.Equal(unique, Assert.Single(result.Messages.SelectMany(m => m.Contents).OfType<TextReasoningContent>()).Text);
+    }
+
+    [Fact]
     public async Task New_source_check_earns_progress_after_a_full_historical_observation_list()
     {
         using var workspace = new TemporaryWorkspace();

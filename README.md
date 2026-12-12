@@ -3,7 +3,7 @@
   <h1>Daniel Kim</h1>
   <p><strong>Software Developer @ C-Sweet · Turning approved requirements into reviewable, tested software</strong></p>
   <p>
-    First-party C-Sweet protocol-v2 agent · <code>com.csweet.software-developer</code> · v2.6.23
+    First-party C-Sweet protocol-v2 agent · <code>com.csweet.software-developer</code> · v2.6.24
   </p>
   <p><strong>Help build this future.</strong> <a href="https://ko-fi.com/O7F226H4A2">Support C-Sweet's development on Ko-fi.</a></p>
   <p>
@@ -56,7 +56,7 @@ block safely. This parser correction does not waive criteria or authorize histor
 First-party C-Sweet engineering agent that implements approved software requirements while keeping
 changes reviewable, tested, and aligned with the product plan.
 
-The package ID is `com.csweet.software-developer`; this implementation is version `2.6.23`
+The package ID is `com.csweet.software-developer`; this implementation is version `2.6.24`
 and uses C-Sweet manifest protocol v2.
 
 ### Experience
@@ -593,9 +593,23 @@ Core parity is verified with Adrian; identities and package versions remain inde
 
 Resolve committed merge-conflict markers and restore the complete developer core, supporting files, historical notes and regression tests from the retained execution branch. Preserve the MCP recovery, real-browser evidence and context improvements. Publish this corrected source before fetching updates in Installed Agents.
 
-Model context preservation: older tool results remain intact until the configured input capacity
-(context window minus generation capacity) fills. The former 24k/16k early compaction thresholds
-are removed. Accepted user scope and recent tool groups remain preserved when compaction is needed.
+### Coding history and incomplete output
+
+The agent keeps the assignment and the two most recent exchanges intact. For older completed
+exchanges with substantial reasoning, it keeps the visible response and bounded tool results,
+including source excerpts. Active calls and their matching results stay together. As the input
+budget fills, older tool output is abbreviated and older tool groups can be evicted.
+The workspace and current validation receipts determine what can be submitted.
+
+On incomplete output or a sustained exact loop in streamed reasoning, checkpointed coding
+work can resume once in a fresh session within the existing turn budget. The agent saves the
+workspace and recovery allowance before continuing. A repeat stops the attempt with a diagnostic
+and the assigned workspace checkpoint. After fixing any provider issue, authorize a new attempt
+on the same assignment to reuse the saved work. Token settings are unchanged.
+
+Set `CSWEET_RECOVERY_URL` and `CSWEET_RECOVERY_MODEL` to test the first recovery decision
+against an OpenAI-compatible endpoint. The synthetic fixture allows only source inspection
+for the live decision. The interruption and subsequent validation steps are scripted.
 
 ## CI dependency fallback
 

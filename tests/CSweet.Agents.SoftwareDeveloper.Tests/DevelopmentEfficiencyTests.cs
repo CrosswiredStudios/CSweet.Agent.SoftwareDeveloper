@@ -26,6 +26,57 @@ public sealed class DevelopmentEfficiencyTests
 
 #pragma warning disable MAAI001
     [Fact]
+    public async Task Completed_reasoning_is_retired_before_clipping_source_and_preserves_recent_protocol()
+    {
+        var history = new CompactionMessageIndex([], null);
+        history.AddGroup(CompactionGroupKind.System, [new(ChatRole.System, "Review required")], null);
+        history.AddGroup(CompactionGroupKind.User, [new(ChatRole.User, "Preserve finding R1.1")], 0);
+        var file = new string('a', 3500) + "function checkDependencyReferences(root)" + new string('b', 3500);
+        for (var i = 0; i < 6; i++)
+            history.AddGroup(CompactionGroupKind.ToolCall, [
+                new(ChatRole.Assistant, [new TextReasoningContent($"trace-{i} " + new string('x', 65_000)),
+                    new TextContent($"Decision {i}"), new FunctionCallContent($"call-{i}", "file_access_read",
+                        new Dictionary<string, object?> { ["fileName"] = "verify.mjs" })]),
+                new(ChatRole.Tool, [new FunctionResultContent($"call-{i}", i == 0 ? file : "ok")])], 0);
+        var strategy = DevelopmentEfficiency.ToolHistory(128_000);
+        Assert.True(await strategy.CompactAsync(history));
+        var kept = history.GetIncludedMessages();
+        var output = string.Join("\n", kept.Select(m => m.Text));
+        Assert.Contains("Review required", output);
+        Assert.Contains("Preserve finding R1.1", output);
+        Assert.Contains("Decision 0", output);
+        Assert.Contains(file, output);
+        Assert.DoesNotContain("trace-", output);
+        var parts = kept.SelectMany(m => m.Contents).ToArray();
+        Assert.Equal(["call-4", "call-5"], parts.OfType<FunctionCallContent>().Select(c => c.CallId));
+        Assert.Equal(["call-4", "call-5"], parts.OfType<FunctionResultContent>().Select(r => r.CallId));
+        Assert.Equal(["trace-4", "trace-5"], parts.OfType<TextReasoningContent>().Select(c => c.Text[..7]));
+        Assert.False(await strategy.CompactAsync(history));
+    }
+
+    [Fact]
+    public async Task Evicting_old_observations_preserves_decisions_and_unfinished_calls()
+    {
+        var history = new CompactionMessageIndex([], null);
+        var trace = new TextReasoningContent(new string('x', 4000));
+        history.AddGroup(CompactionGroupKind.AssistantText, [new(ChatRole.Assistant,
+            [trace, new TextContent("Keep the interface.")])], 0);
+        history.AddGroup(CompactionGroupKind.ToolCall, [
+            new(ChatRole.Assistant, [trace, new TextContent("Keep the test."), new FunctionCallContent("old", "file_access_read")]),
+            new(ChatRole.Tool, [new FunctionResultContent("old", "obsolete source" + new string('x', 8000))])], 0);
+        history.AddGroup(CompactionGroupKind.User, [new(ChatRole.User, "Check the fix.")], 1);
+        history.AddGroup(CompactionGroupKind.ToolCall, [new(ChatRole.Assistant,
+            [trace, new FunctionCallContent("pending", "file_access_read")])], 1);
+        Assert.True(await DevelopmentEfficiency.ToolHistory(2000).CompactAsync(history));
+        var kept = history.GetIncludedMessages().ToArray();
+        Assert.Contains(kept, m => m.Text == "Keep the interface.");
+        Assert.Contains(kept, m => m.Text == "Keep the test.");
+        Assert.DoesNotContain(kept, m => m.Text.Contains("obsolete source"));
+        Assert.Equal("pending", Assert.Single(kept.SelectMany(m => m.Contents).OfType<FunctionCallContent>()).CallId);
+        Assert.Same(trace, Assert.Single(kept.SelectMany(m => m.Contents).OfType<TextReasoningContent>()));
+    }
+
+    [Fact]
     public async Task Large_tool_history_shrinks_without_removing_assistant_reasoning_or_recent_evidence()
     {
         const string accepted = "Accepted direction: Phaser 2D; Chromium only. Criterion A: exact pin. Criterion B: lockfile. Review finding R1.1 remains required.";

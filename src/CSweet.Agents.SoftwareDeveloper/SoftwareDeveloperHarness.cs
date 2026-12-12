@@ -23,7 +23,6 @@ internal static class SoftwareDeveloperHarness
         {
             workflow.Stop = checkpointCancellation.Stop;
             harness = workflow.Attach(harness);
-            prompt += "\nExecution checkpoint (context only): " + workflow.ResumeContext;
         }
         if (shell is not null) shell.StopOnFailure = checkpointCancellation.Stop;
         var checkpoints = checkpoint is null ? null : new WorkspaceCheckpoint(checkpoint, checkpointCancellation.Stop);
@@ -40,7 +39,9 @@ internal static class SoftwareDeveloperHarness
         {
             if (workflow is not null)
             {
-                if (turn > 0 && reportCorrectionTurn != turn)
+                if (turn == 0)
+                    prompt += "\nExecution checkpoint (context only): " + workflow.ResumeContext;
+                else if (reportCorrectionTurn != turn)
                     prompt += "\nCurrent checkpoint. Reuse passing receipts for unchanged source. Address the first missing or failing required check, then write the outcome for independent validation.\n" + workflow.ResumeContext;
                 await workflow.BeginTurnAsync(cancellationToken, reportCorrection: turn == reportCorrectionTurn);
                 if (workflow.Budget.Extended)
@@ -108,7 +109,23 @@ internal static class SoftwareDeveloperHarness
                 prompt = "Resume the retained implementation after an automatic progress checkpoint. " +
                     "Do not repeat inspected files or unchanged checks. Complete the next concrete edit/check, or report the actual infrastructure blocker. " +
                     "New relevant inspection and slow inference are permitted; no explicit review-tool call is required.\n" +
-                    workflow.ResumeContext + "\nOriginal assignment:\n" + assignmentPrompt;
+                    "\nOriginal assignment:\n" + assignmentPrompt;
+                continue;
+            }
+            catch (Exception error) when (workflow is not null && checkpoint is not null &&
+                !cancellationToken.IsCancellationRequested && IncompleteGenerationException.CodeFor(error) is { } code)
+            {
+                // The inner handler first awaited the source checkpoint. Reserve a single fresh
+                // session across repair turns and redeliveries before spending more inference.
+                if (shouldPause?.Invoke() == true) return null;
+                await workflow.ReserveOutputRecoveryAsync(code,
+                    turn < maximumTurns - 1 && !reportCorrectionTurn.HasValue, cancellationToken);
+                activeSession = await harness.CreateSessionAsync(cancellationToken);
+                phase = ModelCallKinds.OutputRecovery;
+                prompt = "The previous generation was incomplete. Resume from the saved workspace with a fresh session. " +
+                    "Keep the plan and completed edits. Use a focused line read to confirm missing source. " +
+                    "Take one concrete next action, check the result, and finish the required report. " +
+                    "Do not assume any action from the interrupted answer ran.\nOriginal assignment:\n" + assignmentPrompt;
                 continue;
             }
             catch (Exception error) when (error is not OperationCanceledException &&

@@ -105,9 +105,11 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
             { FinishReason = ChatFinishReason.Stop };
         var bounded = client.AsBuilder().Use(
             (messages, chat, inner, token) => YieldToController(chat, token)
-                ? Task.FromResult(EndRound()) : inner.GetResponseAsync(messages, chat, token),
+                ? Task.FromResult(EndRound()) : GenerationGuard.Observe(
+                    inner.GetStreamingResponseAsync(messages, chat, token), token).ToChatResponseAsync(token),
             (messages, chat, inner, token) => YieldToController(chat, token)
-                ? EndRound().ToChatResponseUpdates().ToAsyncEnumerable() : inner.GetStreamingResponseAsync(messages, chat, token)).Build();
+                ? EndRound().ToChatResponseUpdates().ToAsyncEnumerable() : GenerationGuard.Observe(
+                    inner.GetStreamingResponseAsync(messages, chat, token), token)).Build();
         return bounded.AsHarnessAgent(options);
     }
 
@@ -121,6 +123,7 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
         lastHistoricalCheck = Budget.LastVerified,
         outstandingFailure = Budget.LastFailureResolved ? null : Budget.LastFailure,
         recentReads = _recentReads.ToArray(),
+        recentEdits = Budget.RecentEdits,
         instruction = "Retained plan is context only. Inspect retained files, recheck previously unavailable infrastructure once, and resume unfinished work. Revalidate current source before publication."
     });
 
@@ -204,6 +207,8 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
                     invocation.Arguments.TryGetValue("fileName", out var path) && path?.ToString() is { Length: > 0 } file)
                 {
                     _edits[file] = _edits.GetValueOrDefault(file) + 1;
+                    if (file.Length <= 512 && !file.Replace('\\', '/').StartsWith(".csweet/", StringComparison.Ordinal))
+                        Budget = Budget with { RecentEdits = Budget.RecentEdits.Where(x => x != file).Append(file).TakeLast(12).ToArray() };
                     _staleLineRetries.Remove(file);
                     if (!_checkedAfterEdit && Plan is not null && VerifyPlannedSteps is { } verify &&
                         !file.Replace('\\', '/').StartsWith(".csweet/", StringComparison.Ordinal) &&
