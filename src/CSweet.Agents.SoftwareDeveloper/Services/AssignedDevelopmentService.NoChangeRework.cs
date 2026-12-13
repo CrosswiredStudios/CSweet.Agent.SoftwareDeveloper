@@ -153,9 +153,28 @@ internal sealed partial class AssignedDevelopmentService
             candidate with { Summary = summary, ChangedFiles = [], Validations = outcome.Validations }, summary);
     }
 
-    /// <summary>How many times this item execution already submitted the given commit for review.</summary>
-    internal static int CandidateSubmissions(IReadOnlyList<WorkExecutionOutcomeV1>? priorOutcomes, string commitSha) =>
-        (priorOutcomes ?? []).Count(prior => Publication(prior, commitSha) is not null);
+    // DecideNoChangeRework already matched the candidate to the clean workspace base.
+    // A newer tip needs review even when validation restored the original tree.
+    internal static bool RequiresPublication(DevelopmentStageOutput candidate, string? branch, string? gitTip) =>
+        (gitTip is not null && !string.Equals(gitTip, candidate.CommitSha, StringComparison.OrdinalIgnoreCase)) ||
+        (!candidate.ResubmitsIntegratedCandidate && branch is not null && branch != candidate.SourceBranch);
+
+    private static bool IsIntegration(WorkExecutionOutcomeV1 outcome) =>
+        outcome.Disposition == WorkExecutionDispositions.Completed && outcome.OutcomeCode == "merged";
+
+    private static bool MatchesIntegration(WorkExecutionOutcomeV1 outcome, string sha) =>
+        outcome.Output.ValueKind == JsonValueKind.Object &&
+        outcome.Output.TryGetProperty("mergeCommitSha", out var merged) && merged.ValueKind == JsonValueKind.String &&
+        string.Equals(merged.GetString(), sha, StringComparison.OrdinalIgnoreCase);
+
+    internal static int CandidateSubmissions(IReadOnlyList<WorkExecutionOutcomeV1>? priorOutcomes, string commitSha)
+    {
+        if (priorOutcomes is null) return 0;
+        // The first publication may have a different source SHA. Each accepted return to
+        // QA records a merged stage, even for an operator resubmission. Don't count both.
+        return Math.Max(priorOutcomes.Count(prior => Publication(prior, commitSha) is not null),
+            priorOutcomes.Count(prior => IsIntegration(prior) && MatchesIntegration(prior, commitSha)));
+    }
 
     /// <summary>The latest development publication in this item execution whose commit is the unchanged workspace base.</summary>
     internal static DevelopmentStageOutput? PublishedCandidate(IReadOnlyList<WorkExecutionOutcomeV1>? priorOutcomes, string baseCommitSha)
@@ -164,10 +183,8 @@ internal sealed partial class AssignedDevelopmentService
         var outcomes = (priorOutcomes ?? []).ToArray();
         var published = outcomes.Reverse().Select(prior => Publication(prior, baseCommitSha)).FirstOrDefault(candidate => candidate is not null);
         if (published is not null) return published;
-        var integration = outcomes.LastOrDefault(prior => prior.Disposition == WorkExecutionDispositions.Completed && prior.OutcomeCode == "merged");
-        if (integration is null || integration.Output.ValueKind != JsonValueKind.Object ||
-            !integration.Output.TryGetProperty("mergeCommitSha", out var merged) || merged.ValueKind != JsonValueKind.String ||
-            !string.Equals(merged.GetString(), baseCommitSha, StringComparison.OrdinalIgnoreCase)) return null;
+        var integration = outcomes.LastOrDefault(IsIntegration);
+        if (integration is null || !MatchesIntegration(integration, baseCommitSha)) return null;
         var author = outcomes.TakeWhile(prior => prior != integration).Reverse()
             .Select(prior => prior.Output.ValueKind == JsonValueKind.Object &&
                 (prior.Output.TryGetProperty("CommitSha", out var commit) || prior.Output.TryGetProperty("commitSha", out commit)) &&

@@ -438,10 +438,10 @@ internal sealed partial class AssignedDevelopmentService(
                 CandidateSubmissions(priorOutcomes, workspace.BaseCommitSha), managerDirections.Count > 0))
             {
                 case NoChangeReworkDecision.Resubmit resubmit:
-                    // Validation can change and restore files across checkpoints. Git can then
-                    // have a newer tip with the same tree. Publish that verified tip for review.
-                    if (workspace.BranchName is { } branch && branch != resubmit.Candidate.SourceBranch ||
-                        Directory.Exists(Path.Combine(workspacePath, ".git")) && finalCheckpoint.Digest != resubmit.Candidate.CommitSha)
+                    // A new assignment branch can start at the already integrated commit.
+                    // Only Git checkpoints identify the tip. Snapshot digests hash the archive.
+                    var gitTip = Directory.Exists(Path.Combine(workspacePath, ".git")) ? finalCheckpoint.Digest : null;
+                    if (RequiresPublication(resubmit.Candidate, workspace.BranchName, gitTip))
                     {
                         outcome = outcome with { Summary = resubmit.Candidate.Summary, ChangedFiles = [] };
                         break;

@@ -36,6 +36,9 @@ public sealed class NoChangeReworkTests
             "merged", "Integrated by the platform.", JsonSerializer.SerializeToElement(new { mergeCommitSha = Sha }), [], []);
         var candidate = CandidateFrom(original, merged)!;
         Assert.True(candidate.ResubmitsIntegratedCandidate);
+        Assert.False(AssignedDevelopmentService.RequiresPublication(candidate, "work/r2", Sha));
+        Assert.True(AssignedDevelopmentService.RequiresPublication(candidate, "work/r2", new string('d', 40)));
+        Assert.True(AssignedDevelopmentService.RequiresPublication(candidate, candidate.SourceBranch, new string('d', 40)));
         Assert.Equal(Sha, candidate.CommitSha);
         Assert.Equal(original.Output.GetProperty("RepositoryId").GetGuid(), candidate.RepositoryId);
         var result = Assert.IsType<NoChangeReworkDecision.Resubmit>(AssignedDevelopmentService.DecideNoChangeRework(
