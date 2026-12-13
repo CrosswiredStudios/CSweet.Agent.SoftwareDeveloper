@@ -126,6 +126,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     [InlineData("orphan-publication")]
     [InlineData("correct-finding-report")]
     [InlineData("new-assignment-branch")]
+    [InlineData("integrated-rework")]
+    [InlineData("integrated-repeat")]
     [InlineData("different-publication")]
     public Task Unchanged_ticket_recovers_only_its_exact_published_commit(string mode) => RunAssignedAsync(true, mode);
 
@@ -212,7 +214,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         VerificationTrial? trial = null, InvoiceFixture? invoice = null)
     {
         var command = python ? "python -m unittest" : "pnpm run typecheck";
-        var unchanged = mode is "orphan-publication" or "different-publication" or "correct-finding-report" or "new-assignment-branch";
+        var integrated = mode is "integrated-rework" or "integrated-repeat";
+        var unchanged = integrated || mode is "orphan-publication" or "different-publication" or "correct-finding-report" or "new-assignment-branch";
         var module = python ? "player.py" : "player.mjs";
         var check = python ? "test_scene.py" : "scene.mjs";
         var fixture = new Dictionary<string, string>
@@ -415,6 +418,23 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             Input = JsonSerializer.SerializeToElement(new { allowedOutcomeCodes = new[] { "code-published", "blocked" } })
         };
         if (delivery is not null && mode is "timeout-repaired" or "work-input") assignment = delivery;
+        if (integrated)
+        {
+            var published = new string('f', 40);
+            var merged = new string('a', 40);
+            WorkExecutionOutcomeV1 Integration() => new(Guid.NewGuid(), Guid.NewGuid(), WorkExecutionDispositions.Completed,
+                "merged", "Integrated.", JsonSerializer.SerializeToElement(new { mergeCommitSha = merged }), [], []);
+            assignment = assignment with { AssignmentRevision = 2, PriorOutcomes = [
+                new(Guid.NewGuid(), Guid.NewGuid(), WorkExecutionDispositions.Completed, "code-published", "Published.",
+                    JsonSerializer.SerializeToElement(new DevelopmentStageOutput(item.Development!.RepositoryId, "InternalGit",
+                        "BranchOnly", "work/retained", published, null, "Published.", [module], [new(command, true, 0)])),
+                    [new("commit", "Source commit", published)], []),
+                Integration(),
+                .. mode == "integrated-repeat" ? new[] { Integration() } : Array.Empty<WorkExecutionOutcomeV1>(),
+                new(Guid.NewGuid(), Guid.NewGuid(), WorkExecutionDispositions.Completed, "failed", "Missing independent evidence.",
+                    JsonSerializer.SerializeToElement(new { candidateCommitSha = merged, findings = new[] { "Verify the player return value." } }),
+                    [new("commit", "Reviewed source", merged)], [])] };
+        }
         if (mode == "correct-finding-report" || mode?.StartsWith("review-", StringComparison.Ordinal) == true)
         {
             var reviewed = new string('b', 40);
@@ -449,7 +469,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     (states.GetValueOrDefault(r.StateKey)?.Revision ?? 0) + 1, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow)))
             .RegisterCapability<PrepareGitWorkspaceRequest, GitWorkspaceResult>(GitWorkspaceCapabilities.Prepare, (_, _) => Task.FromResult(
                 new GitWorkspaceResult(workspace, item.Id, "/remote", item.Development.RepositoryId, "InternalGit", "BranchOnly", invoice?.Target ?? new string('a', 40), "Ready", false)
-                { BranchName = mode == "new-assignment-branch" ? "work/fixture" : null }))
+                { BranchName = integrated || mode == "new-assignment-branch" ? "work/fixture" : null }))
             .RegisterCapability<GitWorkspaceSyncRequest, GitWorkspaceSyncResult>(PlatformGitWorkspaceClient.SyncCapability, (r, _) =>
             {
                 if (r.Direction == "pull") return Task.FromResult(new GitWorkspaceSyncResult(restore ?? source.ToArray()));
@@ -503,6 +523,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             .RegisterCapability<CleanupGitWorkspaceRequest, GitWorkspaceCleanupResult>(GitWorkspaceCapabilities.Cleanup,
                 (_, _) => Task.FromResult(new GitWorkspaceCleanupResult(workspace, false, null)));
         using var model = new DiagnosticClient(command, module, check, python,
+            integrated ? "correct-finding-report" :
             mode is "orphan-publication" or "different-publication" or "long-evidence" or "new-assignment-branch" ? null : mode, () => savedFinalBatch, trial, invoice);
         var installation = Guid.NewGuid();
         var recalled = 0;
@@ -638,12 +659,28 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     return;
                 }
                 Assert.Empty(publications);
+                if (mode == "integrated-repeat")
+                {
+                    Assert.Equal(WorkExecutionDispositions.Blocked, recovered.Disposition);
+                    Assert.Contains(DecisionRequired.Diagnostic, recovered.Diagnostics);
+                    return;
+                }
                 if (mode == "different-publication") Assert.Equal(WorkExecutionDispositions.Blocked, recovered.Disposition);
                 else
                 {
                     Assert.Equal("code-published", recovered.OutcomeCode);
                     Assert.Equal(new string('a', 40), Assert.Single(recovered.Evidence).Value);
                     Assert.Equal("work/retained", recovered.Output.GetProperty("SourceBranch").GetString());
+                    if (integrated)
+                    {
+                        var resubmitted = recovered.Output.Deserialize<DevelopmentStageOutput>()!;
+                        Assert.True(resubmitted.ResubmitsIntegratedCandidate);
+                        Assert.Equal(item.Development.RepositoryId, resubmitted.RepositoryId);
+                        Assert.Equal(new string('a', 40), resubmitted.CommitSha);
+                        Assert.Empty(resubmitted.ChangedFiles);
+                        Assert.Contains(resubmitted.Validations, v => v.Command == command && v.Succeeded && v.ExitCode == 0);
+                        Assert.Contains("[R1.1] already-resolved", recovered.Summary);
+                    }
                     if (mode == "correct-finding-report")
                     {
                         Assert.Equal(1, model.ReportCorrections);
