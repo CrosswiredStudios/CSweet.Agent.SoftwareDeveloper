@@ -37,7 +37,7 @@ internal sealed partial class AssignedDevelopmentService(
                 throw new InvalidOperationException("The development stage requires a software development brief.");
             var output = await ExecuteAssignedTicketAsync(
                 assignment.AttemptId, assignment.AssignmentRevision,
-                assignment.BoardId, item, ReadDependencyPlans(assignment, item), ReadReviewFeedback(assignment),
+                assignment.BoardId, assignment.WorkstreamId, item, ReadDependencyPlans(assignment, item), ReadReviewFeedback(assignment),
                 assignment.PriorOutcomes, assignment.Identifier ?? item.Title, ManagerDirections(assignment), assignment.Evidence ?? [], assignment.StageExecutionId, assignment.SprintExecutionId.HasValue ? assignment.SprintId : null, context, cancellationToken);
             var evidence = new List<WorkExecutionEvidence>
             {
@@ -157,6 +157,7 @@ internal sealed partial class AssignedDevelopmentService(
         Guid operationId,
         long assignmentRevision,
         Guid boardId,
+        Guid projectId,
         WorkItem item,
         IReadOnlyList<DependencyPlan> dependencyPlans,
         IReadOnlyList<ReviewFeedback> reviewFeedback,
@@ -266,6 +267,7 @@ internal sealed partial class AssignedDevelopmentService(
         using var chatClient = await _chatClients.CreateAsync(context, cancellationToken, ModelCallKinds.Implementation);
         var workflow = await DevelopmentWorkflow.LoadAsync(workspacePath,
             $"development/execution/{workspace.WorkspaceId:N}/{assignmentRevision}/{item.PlanningRevision}", item.Id, context, cancellationToken);
+        workflow.DeploymentContext = await context.Platform.Pipelines.DescribeDevelopmentAsync(projectId, cancellationToken);
         workflow.CurrentReceipts = () => progress.Validations.Summary(workspacePath);
         async Task SaveSourceAsync(CancellationToken token)
         {

@@ -11,7 +11,7 @@
   },
   "id": "com.csweet.software-developer",
   "name": "Daniel Kim",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "publisher": {
     "id": "com.csweet",
     "name": "C-Sweet"
@@ -863,6 +863,7 @@
     }
   ],
   "requires": [
+    {"name": "platform.pipeline.read.v1", "scope": "organization", "purpose": "Read healthy development deployments and run status for assigned work.", "modelVisible": false},
     {
       "name": "work.delivery.read.v1",
       "scope": "organization",

@@ -9,6 +9,8 @@ public sealed class WorkspaceShellTests
 {
     [Theory]
     [InlineData("chromium --headless --dump-dom about:blank", true)]
+    [InlineData("chromium --headless --remote-debugging-port=0 --dump-dom about:blank", true)]
+    [InlineData("chromium --headless --remote-debugging-port=9222 --dump-dom about:blank", false)]
     [InlineData("\"$CHROME_BIN\" --dump-dom 'about:blank'", true)]
     [InlineData("chromium --dump-dom http://localhost:8000", false)]
     [InlineData("chromium --screenshot --dump-dom about:blank", false)]

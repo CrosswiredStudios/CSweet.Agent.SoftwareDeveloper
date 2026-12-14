@@ -121,6 +121,7 @@ internal sealed partial class PersonalDevelopmentService
                 using var client = await _chatClients.CreateAsync(context, ct, ModelCallKinds.Implementation);
                 var workflow = await DevelopmentWorkflow.LoadAsync(root,
                     $"development/execution/{workspace.WorkspaceId:N}/{planTask?.Id ?? item.Id:N}/{planTask?.Revision ?? 0}", item.Id, context, ct);
+                workflow.DeploymentContext = await context.Platform.Pipelines.DescribeDevelopmentAsync(item.WorkContext?.WorkstreamId, ct);
                 workflow.CurrentReceipts = () => progress.Validations.Summary(root);
                 shell.AfterCommand = workflow.ObserveCommandAsync;
                 workflow.VerifyPlannedSteps = (execution, focused, token) => PlannedVerification.RunAsync(execution, root, progress, shell,

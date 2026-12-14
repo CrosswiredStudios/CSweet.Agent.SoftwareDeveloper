@@ -13,6 +13,7 @@ namespace CSweet.Agents.SoftwareDeveloper;
 internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? retained = null,
     Func<ExecutionPlan, CancellationToken, Task>? persist = null)
 {
+    internal string DeploymentContext { get; set; } = "";
     internal const string Instructions = CSweet.Agent.SDK.DeliveryInstructions.Overview + "\n" + """
         Before editing, call record_execution_plan with three to five short steps. Each step names the accepted
         requirement and its required verification; include an early check of necessary runtimes/browsers.
@@ -87,7 +88,7 @@ internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? re
 
     internal AIAgent CreateHarness(IChatClient client, HarnessAgentOptions options)
     {
-        options.ChatOptions!.Instructions += "\n" + Instructions;
+        options.ChatOptions!.Instructions += "\n" + Instructions + "\n" + DeploymentContext;
         options.ChatOptions.Tools ??= [];
         options.ChatOptions.Tools.Add(AIFunctionFactory.Create(RecordPlanAsync, "record_execution_plan"));
         options.ChatOptions.Tools.Add(AIFunctionFactory.Create(ReviewAsync, "review_execution_progress"));

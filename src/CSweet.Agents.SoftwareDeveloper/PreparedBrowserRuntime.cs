@@ -21,7 +21,7 @@ internal sealed record PreparedBrowserRuntime(string CachePath, string Executabl
     }
 
     private static bool IsStartupArgument(string argument) => argument.Trim('"', '\'') is
-        "about:blank" or "--dump-dom" or "--headless" or "--headless=new" or "--no-sandbox" or
+        "about:blank" or "--remote-debugging-port=0" or "--dump-dom" or "--headless" or "--headless=new" or "--no-sandbox" or
         "--disable-dev-shm-usage" or "--disable-gpu" or "--no-first-run" ||
         argument.StartsWith("--user-data-dir=", StringComparison.Ordinal);
 

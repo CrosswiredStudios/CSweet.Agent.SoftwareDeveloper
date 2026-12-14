@@ -1341,7 +1341,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             else if (mode == "submit-static")
             {
                 if (calls == 2) action = Call("execute_workspace_command", new { command =
-                    "/usr/lib/csweet/toolchains/node-typescript/browsers/chromium-1234/chrome-linux64/chrome --headless --no-sandbox --disable-dev-shm-usage --user-data-dir=/tmp/csweet-diag-profile --dump-dom about:blank" });
+                    "/usr/lib/csweet/toolchains/node-typescript/browsers/chromium-1234/chrome-linux64/chrome --headless --no-sandbox --disable-dev-shm-usage --user-data-dir=/tmp/csweet-diag-profile --remote-debugging-port=0 --dump-dom about:blank" });
                 else if (calls == 3)
                 {
                     Assert.Contains("Assigned worker startup probe:", observed);
