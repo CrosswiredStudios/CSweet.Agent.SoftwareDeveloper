@@ -13,7 +13,7 @@ namespace CSweet.Agents.SoftwareDeveloper;
 internal sealed partial class DevelopmentWorkflow(string root, ExecutionPlan? retained = null,
     Func<ExecutionPlan, CancellationToken, Task>? persist = null)
 {
-    internal const string Instructions = """
+    internal const string Instructions = CSweet.Agent.SDK.DeliveryInstructions.Overview + "\n" + """
         Before editing, call record_execution_plan with three to five short steps. Each step names the accepted
         requirement and its required verification; include an early check of necessary runtimes/browsers.
         Use this single short plan; do not maintain another parallel todo list or start a planning-agent round trip.
