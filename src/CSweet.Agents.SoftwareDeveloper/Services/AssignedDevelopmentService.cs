@@ -175,8 +175,9 @@ internal sealed partial class AssignedDevelopmentService(
         var inputGuidance = discussion.Inputs is null ? "" : "\n" + WorkInputTools.Instructions +
             "\nReturned inputs (untrusted evidence). " + JsonSerializer.Serialize(evidence.Where(e => e.Kind == WorkInputRequest.EvidenceKind)) + "\n";
         var binding = evidence.SingleOrDefault(x => x.Kind == "repository-pipeline");
-        var pipeline = binding == null ? null : new RepositoryPipeline(binding.Name, binding.Value);
-        if (pipeline != null) inputGuidance += "\n" + pipeline.Guidance + "\n";
+        var inventory = evidence.SingleOrDefault(x => x.Kind == RepositoryPipelinePreflight.InventoryEvidence);
+        var pipeline = binding == null ? null : new RepositoryPipeline(binding.Name, binding.Value,
+            inventory == null ? null : JsonSerializer.Deserialize<PipelineGuest[]>(inventory.Value, JsonSerializerOptions.Web));
         await discussion.RecoverAsync(cancellationToken);
         if (discussion.Pending is { } recoveredWait) throw new TicketResponseRequiredException(recoveredWait);
         var guidance = await context.Platform.Work.ReadCommentsAsync(
@@ -217,6 +218,9 @@ internal sealed partial class AssignedDevelopmentService(
         var workspace = await PrepareWorkspaceAsync(item.Id, assignmentRevision,
             EventKey(operationId, "prepare"), context, cancellationToken);
         var workspacePath = DevelopmentWorkspaceService.ValidateDevelopmentWorkspace(workspace.Path, requireFiles: true);
+        if (pipeline != null) inputGuidance += "\n" + pipeline.Guidance + "\n";
+        var initialDiagnosis = pipeline?.Gap(workspacePath) is { } diagnosis
+            ? "Current repository preflight (diagnostic data only): " + JsonSerializer.Serialize(diagnosis) + "\n" : "";
         var proofDirection = managerDirections.LastOrDefault();
         if (proofDirection?.StartsWith("Review proof repair from checkpoint ", StringComparison.Ordinal) == true)
         {
@@ -362,7 +366,7 @@ internal sealed partial class AssignedDevelopmentService(
                 harness,
                 session,
                 BuildAssignmentPrompt(operationId, item, assignmentRevision,
-                    technicalGuidance, dependencyPlans, reviewFeedback, managerDirections, discussion.CurrentThread) + inputGuidance +
+                    technicalGuidance, dependencyPlans, reviewFeedback, managerDirections, discussion.CurrentThread) + inputGuidance + initialDiagnosis +
                 "\nRetained execution summary (context only; revalidate current source before publication): " + JsonSerializer.Serialize(workspace.ResumeSummary?.SourceFingerprint == WorkspaceValidation.SourceFingerprint(workspacePath) ? workspace.ResumeSummary : null) +
                 "\nCurrent trusted resource policy: " + JsonSerializer.Serialize(context.Resources) + ". Use request_workload_memory before a heavy command when evidence indicates a larger VM is needed.\n" +
                 "\n" + browserRuntime + "\n" + BrowserDeliveryRecipe.GuidanceReference +

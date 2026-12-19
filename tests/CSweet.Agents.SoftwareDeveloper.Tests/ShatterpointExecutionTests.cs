@@ -44,6 +44,10 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             File.WriteAllText(path, plan.Replace("public", "../external"));
             Assert.NotEqual(original, WorkspaceValidation.SourceFingerprint(root.FullName));
             Assert.NotNull(setup.Gap(root.FullName));
+            File.WriteAllText(path, """{"version":1,"steps":[{"id":"build","argv":["node","build.mjs"]}],"outputs":[{"id":"web","kind":"static-site","path":"public"}]}""");
+            Assert.Contains("Declare node", setup.Gap(root.FullName));
+            File.WriteAllText(path, """{"version":1,"steps":[{"kind":"declare-software"}],"outputs":[]}""");
+            Assert.Contains("$.steps[0].kind", setup.Gap(root.FullName));
             File.WriteAllText(path, """{"version":1,"steps":[],"outputs":[]}""");
             Assert.NotNull(setup.Gap(root.FullName));
         }
