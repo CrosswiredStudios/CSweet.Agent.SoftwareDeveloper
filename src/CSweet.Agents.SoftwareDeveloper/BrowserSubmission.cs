@@ -1,4 +1,5 @@
 using System.Text.Json;
+using CSweet.Agent.SDK;
 using CSweet.WorkManagement.Contracts;
 
 namespace CSweet.Agents.SoftwareDeveloper;
@@ -71,9 +72,18 @@ internal sealed class BrowserSubmission(string root, WorkspaceValidation validat
                 BrowserSmokeCheck.Command(directory, false);
                 if (requireScenarios) AddInteraction(directory, candidate.BrowserObservationRecords ?? scenarios.ObservationRecords ?? []);
                 if (requireSmoke) smokeTargets.TryAdd(directory, false);
+                if (interactions.Count != 0)
+                {
+                    foreach (var record in BrowserScenarios.ActiveRecords(root))
+                    {
+                        if (interactions.Count == 1) interactions.Single().Value.Add(record.Path);
+                        else if (interactions.Values.Count(paths => paths.Contains(record.Path)) != 1)
+                            return Failure("browser submission", $"Bind {record.Path} to exactly one browser output.");
+                    }
+                }
                 foreach (var (target, records) in interactions)
                 {
-                    var scenario = await scenarios.VerifySubmissionAsync(target, records.ToArray(), token);
+                    var scenario = await scenarios.VerifySubmissionAsync(target, records.Order(StringComparer.Ordinal).ToArray(), token);
                     evidence.Add(scenario);
                     if (!scenario.Succeeded) return candidate with { Validations = evidence };
                 }

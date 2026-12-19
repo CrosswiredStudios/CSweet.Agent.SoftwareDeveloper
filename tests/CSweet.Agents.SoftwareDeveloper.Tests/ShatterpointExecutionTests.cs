@@ -332,6 +332,18 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 }
                 """;
             fixture["index.html"] = TestPage("Enter");
+            if (mode == "browser")
+            {
+                const string old = """
+                    <!-- csweet:observed:begin -->
+                    ```json
+                    {"contract":1,"valid":true,"passed":true,"build":"old","problems":[],"scenarios":[]}
+                    ```
+                    <!-- csweet:observed:end -->
+                    """;
+                fixture["observations/earlier.md"] = old;
+                fixture["observations/archive.md"] = "<!-- csweet:observed:historical -->\n" + old;
+            }
             command = "pnpm run build";
             if (submission)
             {
@@ -922,6 +934,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 }
                 var validations = Assert.Single(publications).Validations!;
                 var scenario = Assert.Single(validations, v => v.Command.Contains("browser-scenarios.cjs") && v.Succeeded);
+                Assert.Contains("--record observations/earlier.md", scenario.Command);
+                Assert.DoesNotContain("archive.md", scenario.Command);
                 Assert.Contains("retry/key: equals expected r, observed r", scenario.DiagnosticExcerpt);
                 Assert.Contains("Cited emitted events: [0=", scenario.DiagnosticExcerpt);
                 var smoke = Assert.Single(validations, v => v.Command.Contains("browser-smoke.cjs") && v.Succeeded);

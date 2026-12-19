@@ -23,7 +23,10 @@ internal static class BrowserScenarioCheck
             "window.csweetScenarios.run() returning {contract:1, scenarios:[{id,events,checks}]} within 10 seconds. " +
             "Events carry type, t and actual data. Each check names its criterion, expected and observed values, comparison " +
             "(equals, atMost, atLeast or includes), and evidence indexes into the emitted events. Use run_browser_scenarios for early diagnostics. " +
-            "List every delivered Markdown observation record in browserObservationRecords. Submission builds the candidate, runs the scenarios, " +
+            "Plan the observation that would disprove each criterion. For transitions, capture immutable before, trigger and after snapshots with sequence numbers. " +
+            "Capture the actual triggering values before reset or mutation. Wait for the specific event, assert no early or duplicate transition, and distinguish the restored state. " +
+            "For visible changes independently measure the rendered output after drawing. Internal state alone cannot prove visibility. " +
+            "Exercise a negative control for each failure mode. Name new Markdown records in browserObservationRecords. Submission discovers existing records, builds the candidate, runs the scenarios, " +
             "regenerates the measured sections, and runs any required smoke check. Keep interpretation outside the measured section. QA repeats the run.";
     }
 
