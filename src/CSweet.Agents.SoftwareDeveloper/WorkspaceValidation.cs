@@ -180,12 +180,14 @@ internal sealed class WorkspaceValidation
         while (pending.TryPop(out var directory))
         foreach (var path in Directory.EnumerateFileSystemEntries(directory).Order(StringComparer.Ordinal))
         {
+            if (directory == Path.Combine(root, ".csweet") && Path.GetFileName(path) != "pipeline.json") continue;
             if (++count > 20000) throw new OperationalDevelopmentException("Validation source inventory exceeds its bound.");
             var attributes = File.GetAttributes(path);
             if ((attributes & FileAttributes.ReparsePoint) != 0) continue;
             if ((attributes & FileAttributes.Directory) != 0)
             {
-                if (Path.GetFileName(path) is not (".git" or ".csweet" or "node_modules" or "bin" or "obj" or "dist" or "build" or "coverage" or "test-results" or ".venv" or "target" or "__pycache__")) pending.Push(path);
+                if (directory == root && Path.GetFileName(path) == ".csweet") pending.Push(path);
+                else if (Path.GetFileName(path) is not (".git" or ".csweet" or "node_modules" or "bin" or "obj" or "dist" or "build" or "coverage" or "test-results" or ".venv" or "target" or "__pycache__")) pending.Push(path);
                 continue;
             }
             bytes += new FileInfo(path).Length;

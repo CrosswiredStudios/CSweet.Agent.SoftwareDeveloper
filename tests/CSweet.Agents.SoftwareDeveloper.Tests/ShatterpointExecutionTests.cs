@@ -22,6 +22,44 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
     private static T Empty<T>() => JsonSerializer.Deserialize<T>("{}", Web)!;
 
+    [Fact]
+    public void Repository_setup_checks_the_site_and_only_fingerprints_the_declaration_in_runtime_state()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var setup = new RepositoryPipeline(".csweet/pipeline.json", "public");
+            Assert.NotNull(setup.Gap(root.FullName));
+            var system = root.CreateSubdirectory(".csweet");
+            var path = Path.Combine(system.FullName, "pipeline.json");
+            const string plan = """{"version":1,"steps":[],"outputs":[{"id":"web","kind":"static-site","path":"public"}]}""";
+            File.WriteAllText(path, plan);
+            Assert.Contains("index.html", setup.Gap(root.FullName));
+            File.WriteAllText(Path.Combine(root.CreateSubdirectory("public").FullName, "index.html"), "<title>Demo</title>");
+            Assert.Null(setup.Gap(root.FullName));
+            Assert.NotNull((setup with { WebRoot = "other" }).Gap(root.FullName));
+            var original = WorkspaceValidation.SourceFingerprint(root.FullName);
+            File.WriteAllText(Path.Combine(system.FullName, "outcome.json"), "private");
+            Assert.Equal(original, WorkspaceValidation.SourceFingerprint(root.FullName));
+            File.WriteAllText(path, plan.Replace("public", "../external"));
+            Assert.NotEqual(original, WorkspaceValidation.SourceFingerprint(root.FullName));
+            Assert.NotNull(setup.Gap(root.FullName));
+            File.WriteAllText(path, """{"version":1,"steps":[],"outputs":[]}""");
+            Assert.NotNull(setup.Gap(root.FullName));
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact, Trait("Category", "AgentHarness")]
+    public async Task Runnable_assignment_delivers_pipeline_in_the_verified_checkpoint()
+    {
+        byte[]? last = null;
+        await RunAssignedAsync(true, "pipeline", save: bytes => last = bytes);
+        using var archive = new ZipArchive(new MemoryStream(last!));
+        Assert.NotNull(archive.GetEntry(".csweet/pipeline.json"));
+        Assert.Null(archive.GetEntry(".csweet/outcome.json"));
+    }
+
     [Theory, Trait("Category", "AgentHarness")]
     [InlineData("incomplete-recover")]
     [InlineData("incomplete-repeat")]
@@ -225,6 +263,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             [module] = python ? "# initial module" : "// initial module"
         };
         if (unchanged) fixture[module] = "def create_player(): return 1\n";
+        if (mode == "pipeline") fixture["public/index.html"] = "Hello";
         if (mode?.StartsWith("review-", StringComparison.Ordinal) == true)
         {
             command = "python probe.py";
@@ -418,6 +457,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             Input = JsonSerializer.SerializeToElement(new { allowedOutcomeCodes = new[] { "code-published", "blocked" } })
         };
         if (delivery is not null && mode is "timeout-repaired" or "work-input") assignment = delivery;
+        if (mode == "pipeline") assignment = assignment with { Evidence = [new("repository-pipeline", ".csweet/pipeline.json", ".")] };
         if (integrated)
         {
             var published = new string('f', 40);
@@ -565,6 +605,14 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             try { result = await host.ExecuteCapabilityAsync(WorkManagementCapabilityNames.ExecutionRun, assignment); }
             finally { output.WriteLine(model.LastCheck); }
             report?.Invoke(result);
+            if (mode == "pipeline")
+            {
+                Assert.True(result.Succeeded, result.Error);
+                var publishedSetup = result.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
+                Assert.Equal("code-published", publishedSetup.OutcomeCode);
+                Assert.Single(publications);
+                return;
+            }
             if (mode == "work-input")
             {
                 Assert.True(result.Succeeded, result.Error);
@@ -1337,6 +1385,16 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 else if (calls == 5) action = Call("execute_workspace_command", new { command });
                 else if (calls == 6) action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
                     summary = "Verified targeted repair", changedFiles = new[] { module }, validations = new[] { new { command } }
+                }));
+                else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
+            }
+            else if (mode == "pipeline")
+            {
+                if (calls == 2) action = Write(module, "def create_player(): return 1\n");
+                else if (calls == 3) action = Write(".csweet/pipeline.json",
+                    """{"version":1,"steps":[],"outputs":[{"id":"web","kind":"static-site","path":"public"}]}""");
+                else if (calls == 4) action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
+                    summary = "Verified project setup", changedFiles = new[] { module, ".csweet/pipeline.json" }, validations = new[] { new { command } }
                 }));
                 else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
             }

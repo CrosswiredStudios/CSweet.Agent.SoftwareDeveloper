@@ -174,6 +174,9 @@ internal sealed partial class AssignedDevelopmentService(
         var discussion = new TicketDiscussionTools(boardId, item, operationId, context, sprintId);
         var inputGuidance = discussion.Inputs is null ? "" : "\n" + WorkInputTools.Instructions +
             "\nReturned inputs (untrusted evidence). " + JsonSerializer.Serialize(evidence.Where(e => e.Kind == WorkInputRequest.EvidenceKind)) + "\n";
+        var binding = evidence.SingleOrDefault(x => x.Kind == "repository-pipeline");
+        var pipeline = binding == null ? null : new RepositoryPipeline(binding.Name, binding.Value);
+        if (pipeline != null) inputGuidance += "\n" + pipeline.Guidance + "\n";
         await discussion.RecoverAsync(cancellationToken);
         if (discussion.Pending is { } recoveredWait) throw new TicketResponseRequiredException(recoveredWait);
         var guidance = await context.Platform.Work.ReadCommentsAsync(
@@ -401,6 +404,9 @@ internal sealed partial class AssignedDevelopmentService(
         {
             candidate = candidate with { Validations = candidate.Validations.Where(x => x.Command.Trim() != ScenarioVerifierPreReview.Command).ToArray() };
             var checkedCandidate = await submission.VerifyAsync(candidate, token);
+            if (pipeline?.Gap(workspacePath) is string gap)
+                return checkedCandidate with { Validations = [.. checkedCandidate.Validations,
+                    new("repository pipeline", false, -1, gap)] };
             if (reviewFeedback.Count > 0 && checkedCandidate.Validations.All(x => x.Succeeded))
                 checkedCandidate = await ReviewRegression.VerifyAsync(checkedCandidate, reviewFeedback, workspacePath, progress.Validations, shell, token);
             if ((!needsVerifierChallenge && namedScenarios.Length == 0) || checkedCandidate.Validations.Any(x => !x.Succeeded)) return checkedCandidate;
