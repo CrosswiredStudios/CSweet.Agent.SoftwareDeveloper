@@ -115,6 +115,8 @@ internal sealed partial class PersonalDevelopmentService
                 await ProgressAsync("Writing application code, Docker configuration, and tests.");
                 await using var shell = SoftwareDeveloperHarness.CreateShell(root);
                 var progress = new WorkspaceProgress(item.Id, context.ReportProgressAsync, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, workspacePath: root);
+                progress.Validations.BindCheckpoint(workspace, 1, $"{planTask?.Id ?? item.Id:N}/{planTask?.Revision ?? 0}",
+                    context, allowReuse: state.PlanRepairAttempt == 0 && state.ReviewRepairAttempt == 0);
                 var sizing = new WorkspaceResourceSizing(workspace, 1, context, progress.Validations);
                 shell.BeforeCommand = sizing.BeforeCommandAsync;
                 await sizing.BeforeCommandAsync("build", ct);

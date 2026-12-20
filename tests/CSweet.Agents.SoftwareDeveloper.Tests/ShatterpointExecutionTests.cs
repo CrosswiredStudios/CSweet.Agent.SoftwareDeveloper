@@ -244,6 +244,13 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         finally { Environment.SetEnvironmentVariable("CHROMIUM_PATH", previous); }
     }
 
+    [Fact, Trait("Category", "AgentHarness")]
+    public Task Ticket19_replays_eight_passing_checks_before_sizing_and_publishes_once() =>
+        RunAssignedAsync(false, "ticket19");
+
+    private static readonly string[] Ticket19Checks = Enumerable.Range(1, 8)
+        .Select(n => $"node verify.mjs --case-{n}").ToArray();
+
     public async Task<AgentWorkResult> RunTimeoutRepairAsync(WorkExecutionAssignment delivery)
     {
         AgentWorkResult? observed = null;
@@ -436,6 +443,18 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 assert.equal(accepts('Local: \x1b[1m5173\x1b[0m'), false);
                 """;
         }
+        if (mode == "ticket19")
+        {
+            command = Ticket19Checks[0];
+            fixture.Clear();
+            fixture[module] = "// initial module";
+            fixture["verify.mjs"] = """
+                import {createPlayer} from './player.mjs';
+                import {writeFileSync} from 'node:fs';
+                if (createPlayer() !== 1) process.exit(1);
+                writeFileSync('.csweet/ran-' + process.argv[2], 'once', {flag:'wx'});
+                """;
+        }
         using (var zip = new ZipArchive(source, ZipArchiveMode.Create, true))
             foreach (var (file, content) in fixture)
             {
@@ -508,6 +527,10 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         var states = new Dictionary<string, AgentOperatingStateResponse>();
         var savedFinalBatch = false;
         var saves = new List<(string Digest, string Metadata)>();
+        using var interruption = new CancellationTokenSource();
+        WorkspaceResumeSummary? retained = null;
+        var resumed = false;
+        var checkedFirstSave = false;
         var publications = new List<PublishGitWorkspaceRequest>();
         var runtime = new AgentTestRuntime()
             .RegisterCapability<ReadProjectPipeline, ProjectPipelineSnapshot>(ProjectPipelineCapabilities.Read,
@@ -530,7 +553,20 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 { BranchName = integrated || mode == "new-assignment-branch" ? "work/fixture" : null }))
             .RegisterCapability<GitWorkspaceSyncRequest, GitWorkspaceSyncResult>(PlatformGitWorkspaceClient.SyncCapability, (r, _) =>
             {
-                if (r.Direction == "pull") return Task.FromResult(new GitWorkspaceSyncResult(restore ?? source.ToArray()));
+                if (r.Direction == "pull") return Task.FromResult(new GitWorkspaceSyncResult(restore ?? source.ToArray())
+                    { ResumeSummary = retained });
+                if (mode == "ticket19")
+                {
+                    if (resumed && !checkedFirstSave)
+                    {
+                        Assert.Equal("build", r.CommandClass);
+                        Assert.Equal(Ticket19Checks, r.ResumeSummary!.Validations.Select(v => v.Command));
+                        checkedFirstSave = true;
+                    }
+                    retained = r.ResumeSummary;
+                    restore = r.Archive;
+                    if (!resumed && retained?.Validations.Count == 8) interruption.Cancel();
+                }
                 save?.Invoke(r.Archive!);
                 if (invoice is not null) invoice.Snapshot = r.Archive!;
                 var digest = Convert.ToHexStringLower(SHA256.HashData(r.Archive!));
@@ -612,11 +648,35 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         }
         var host = new AgentTestHost(new SoftwareDeveloperAgent(model), runtime, namedScenario ? new(employee, "Developer", null, null, null, [], null, null, null) : null,
             businessId: business, installationId: installation.ToString());
+        if (mode == "ticket19") runtime.Resources = new(4096, 8192, 0, ToolchainFingerprint: "guest-1");
         var settings = new Dictionary<string, JsonElement> { ["llmProviderId"] = JsonSerializer.SerializeToElement(Guid.NewGuid().ToString()),
             ["llmModel"] = JsonSerializer.SerializeToElement("fixture") };
         try
         {
             Assert.True((await host.ApplyConfigurationAsync(new(installation, "1.0", settings, settings.Keys.ToArray(), 1, "fixture"))).Succeeded);
+            if (mode == "ticket19")
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => host.ExecuteCapabilityAsync(
+                    WorkManagementCapabilityNames.ExecutionRun, assignment, cancellationToken: interruption.Token));
+                Assert.Empty(publications);
+                Assert.Equal(8, retained!.PassingChecks(retained.SourceFingerprint, retained.EnvironmentFingerprint).Count);
+                resumed = true;
+                host = new AgentTestHost(new SoftwareDeveloperAgent(model), runtime,
+                    businessId: business, installationId: installation.ToString());
+                Assert.True((await host.ApplyConfigurationAsync(new(installation, "1.0", settings, settings.Keys.ToArray(), 1, "fixture"))).Succeeded);
+                var replay = await host.ExecuteCapabilityAsync(WorkManagementCapabilityNames.ExecutionRun, assignment);
+                Assert.True(replay.Succeeded, replay.Error);
+                var accepted = replay.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
+                Assert.True(accepted.OutcomeCode == "code-published", accepted.Summary);
+                Assert.Equal(assignment.AttemptId, accepted.AttemptId);
+                Assert.True(checkedFirstSave);
+                var publication = Assert.Single(publications);
+                Assert.Equal(workspace, publication.WorkspaceId);
+                Assert.Equal(Ticket19Checks, publication.Validations!.Select(v => v.Command));
+                Assert.All(publication.Validations!, v => Assert.True(v.Succeeded && v.ExitCode == 0));
+                Assert.Equal(8, Directory.GetFiles(Path.Combine(root, ".csweet"), "ran-*").Length);
+                return;
+            }
             AgentWorkResult result;
             try { result = await host.ExecuteCapabilityAsync(WorkManagementCapabilityNames.ExecutionRun, assignment); }
             finally { output.WriteLine(model.LastCheck); }
@@ -1328,6 +1388,15 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new { summary = "Startup candidate ready", changedFiles = new[] { "index.html" },
                         validations = new[] { "node verify.cjs", Restore }.Select(cmd => new { command = cmd }) }));
                 }
+            }
+            else if (mode == "ticket19")
+            {
+                if (calls == 2) action = Write(module, "export const createPlayer = () => 1;");
+                else if (calls is 3 or 4) action = Call("execute_workspace_commands", new { commands = Ticket19Checks });
+                else if (calls == 5) action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
+                    summary = "Verified eight retained checks.", changedFiles = new[] { module },
+                    validations = Ticket19Checks.Select(cmd => new { command = cmd }) }));
+                else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
             }
             else if (mode == "record-export")
             {

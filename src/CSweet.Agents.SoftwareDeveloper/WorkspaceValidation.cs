@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Agents.AI.Tools.Shell;
+using CSweet.Agent.SDK;
 
 namespace CSweet.Agents.SoftwareDeveloper;
 
@@ -10,6 +11,39 @@ internal sealed class WorkspaceValidation
     private readonly Dictionary<string, (string Source, SoftwareDevelopmentValidation Result)> _receipts = new(StringComparer.Ordinal);
     internal long InputRevision { get; private set; }
     private readonly Queue<(string Command, string Source, string Diagnostic)> _failures = new();
+    private readonly Dictionary<string, string> _environments = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _restored = new(StringComparer.Ordinal);
+    private WorkspaceValidationInputs? _inputs;
+
+    // Only broker-returned checks for this exact assignment can cross callbacks.
+    // Never import an outcome file, model claim, old summary without an environment,
+    // or a substitute for a fresh browser measurement, dependency restore or review.
+    internal void BindCheckpoint(GitWorkspaceResult workspace, long revision, string scope,
+        AgentRuntimeContext context, bool allowReuse)
+    {
+        _inputs = WorkspaceValidationInputs.Bind(workspace, revision, scope, SoftwareDeveloperProfile.Version, context);
+        if (!allowReuse || _inputs is null || workspace.ResumeSummary is not { } summary) return;
+        var source = SourceFingerprint(workspace.Path);
+        var environment = _inputs.Fingerprint();
+        foreach (var check in summary.PassingChecks(source, environment))
+        {
+            if (!IsProjectCheck(check.Command)) continue;
+            _receipts[check.Command] = (source, new(check.Command, true, 0));
+            _restored.Add(check.Command);
+            _environments[check.Command] = environment!;
+        }
+    }
+
+    // Arbitrary commands can have side effects even when they returned zero.
+    private static bool IsProjectCheck(string command) => IsStandalone(command) &&
+        command != ActionVerification.Command &&
+        System.Text.RegularExpressions.Regex.IsMatch(command,
+            @"\A(?!.*(?:browser|smoke|playwright|scenario|capture))(?:(?:npm|pnpm|yarn|bun) (?:run )?(?:verify|test|check|lint|typecheck)(?::[\w-]+)*|python3? -m unittest|dotnet test|(?:node|python3?) (?:[\w-]+/)*(?:verify|test|check|lint)[\w.-]*\.(?:js|mjs|cjs|py)(?: --[\w-]+)*)\z",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    internal bool HasRestoredCheck(string command, string root) =>
+        _restored.Contains(command) && _receipts[command].Source == SourceFingerprint(root) &&
+        _environments[command] == _inputs?.Fingerprint();
 
     internal bool ObservedFailure(string command, string currentSource, string diagnostic) =>
         _failures.Any(f => f.Command == command && f.Source != currentSource &&
@@ -18,8 +52,11 @@ internal sealed class WorkspaceValidation
     internal CSweet.Agent.SDK.WorkspaceResumeSummary Summary(string root)
     {
         var source = SourceFingerprint(root);
-        return new(source, _receipts.Where(x => x.Value.Source == source && x.Key.Length <= 512).TakeLast(16)
-            .Select(x => new CSweet.Agent.SDK.WorkspaceValidationReceipt(x.Key, x.Value.Result.Succeeded, x.Value.Result.ExitCode)).ToArray());
+        var environment = _environments.Count > 0 ? _inputs?.Fingerprint() : null;
+        var checks = _receipts.Where(x => x.Value.Source == source && x.Key.Length <= 512 &&
+            (!_environments.TryGetValue(x.Key, out var observed) || observed == (environment ?? ""))).TakeLast(16)
+            .Select(x => new WorkspaceValidationReceipt(x.Key, x.Value.Result.Succeeded, x.Value.Result.ExitCode)).ToArray();
+        return new(source, checks) { EnvironmentFingerprint = environment };
     }
 
     internal const string Guidance = "Validation evidence must use a single supported executable command with its actual exit code. " +
@@ -118,10 +155,19 @@ internal sealed class WorkspaceValidation
              words[0] == "dotnet" && words[1] == "restore"))
         {
             _receipts.Clear();
+            _restored.Clear();
+            _environments.Clear();
             InputRevision++;
         }
         if (IsStandalone(command))
         {
+            _restored.Remove(command);
+            _environments.Remove(command);
+            if (_inputs is not null && IsProjectCheck(command) && result.ExitCode == 0 && !result.TimedOut)
+            {
+                if (_inputs.Fingerprint() is { } environment) _environments[command] = environment;
+                else _environments[command] = ""; // cannot be exported as a reusable pass
+            }
             var diagnostic = result.ExitCode == 0 ? (command == ActionVerification.Command ?
                 result.Stdout.Split('\n').LastOrDefault(line => line.StartsWith("ACTION_CHECKS_PASSED ", StringComparison.Ordinal) && line.Length <= 6000)?.TrimEnd('\r') : null) : new string((result.Stderr + "\n" + result.Stdout)
                 .Where(x => !char.IsControl(x) || x is '\n' or '\r' or '\t').TakeLast(6000).ToArray());
@@ -152,7 +198,9 @@ internal sealed class WorkspaceValidation
                 verified.Add(new(declared.Command, false, -1, preparationError));
                 break;
             }
-            if (!_receipts.TryGetValue(declared.Command, out var receipt) || receipt.Source != source || prepareFreshCommand is not null)
+            var reused = HasRestoredCheck(declared.Command, root);
+            if (!_receipts.TryGetValue(declared.Command, out var receipt) || receipt.Source != source ||
+                !reused && (prepareFreshCommand is not null || _restored.Contains(declared.Command)))
             {
                 var result = await shell.RunAsync(declared.Command, token);
                 if (SourceFingerprint(root) != source)

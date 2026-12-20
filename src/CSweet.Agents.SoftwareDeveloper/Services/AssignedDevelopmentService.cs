@@ -262,6 +262,8 @@ internal sealed partial class AssignedDevelopmentService(
         var progress = new WorkspaceProgress(item.Id, context.ReportProgressAsync, _logger, workspacePath: workspacePath);
         var repair = WorkspaceTimeoutRepair.From(evidence, workspace, workspacePath);
         progress.TimeoutRepair = repair;
+        progress.Validations.BindCheckpoint(workspace, assignmentRevision, $"{stageExecutionId:N}/{item.PlanningRevision}",
+            context, repair is null && managerDirections.Count == 0 && reviewFeedback.Count == 0);
         if (repair is not null) technicalGuidance.Add(repair.Guidance);
         var sizing = new WorkspaceResourceSizing(workspace, assignmentRevision, context, progress.Validations);
         shell.BeforeCommand = sizing.BeforeCommandAsync;
@@ -283,8 +285,7 @@ internal sealed partial class AssignedDevelopmentService(
             workflow.SavedCheckpoint = receipt.Digest;
         }
         workflow.BindAttempt(operationId);
-        if (workspace.ResumeSummary is { } resumed && resumed.SourceFingerprint == WorkspaceValidation.SourceFingerprint(workspacePath))
-            workflow.ReconcileVerifiedChecks(resumed);
+        workflow.ReconcileVerifiedChecks(progress.Validations.Summary(workspacePath));
         shell.AfterCommand = workflow.ObserveCommandAsync;
         workflow.VerifyPlannedSteps = (plan, focused, token) => PlannedVerification.RunAsync(plan, workspacePath, progress, shell,
             ct => context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, ct,
@@ -367,7 +368,7 @@ internal sealed partial class AssignedDevelopmentService(
                 session,
                 BuildAssignmentPrompt(operationId, item, assignmentRevision,
                     technicalGuidance, dependencyPlans, reviewFeedback, managerDirections, discussion.CurrentThread) + inputGuidance + initialDiagnosis +
-                "\nRetained execution summary (context only; revalidate current source before publication): " + JsonSerializer.Serialize(workspace.ResumeSummary?.SourceFingerprint == WorkspaceValidation.SourceFingerprint(workspacePath) ? workspace.ResumeSummary : null) +
+                "\nVerified project checks available for this source and environment. Reuse matching results and run missing checks. Browser and review evidence still require fresh verification.\n" + JsonSerializer.Serialize(progress.Validations.Summary(workspacePath)) +
                 "\nCurrent trusted resource policy: " + JsonSerializer.Serialize(context.Resources) + ". Use request_workload_memory before a heavy command when evidence indicates a larger VM is needed.\n" +
                 "\n" + browserRuntime + "\n" + BrowserDeliveryRecipe.GuidanceReference +
                 "\n" + BrowserSmokeCheck.AssignmentNote(item) +

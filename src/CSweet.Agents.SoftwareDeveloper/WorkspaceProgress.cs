@@ -117,9 +117,12 @@ internal sealed class WorkspaceProgress(Guid itemId, Func<object, CancellationTo
 
     internal async Task<(string Output, bool Succeeded, int ExitCode)> RunShellCoreAsync(BoundedWorkspaceShell shell, string command, CancellationToken token, bool diagnosed = false)
     {
+        token.ThrowIfCancellationRequested();
         if (!diagnosed && TimeoutRepair is { } repair && command.Trim() == repair.Command &&
             workspacePath is not null && WorkspaceValidation.SourceFingerprint(workspacePath) == repair.Source)
             return ("Deferred on unchanged source. No command ran and no validation receipt was recorded. " + repair.Guidance, false, -1);
+        if (!diagnosed && workspacePath is not null && Validations.HasRestoredCheck(command, workspacePath))
+            return ("Reused the passing checkpoint for this command on unchanged source and inputs (exit 0). No new execution.", true, 0);
         var operation = Interlocked.Increment(ref _operations);
         var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(command)));
         int repeated;

@@ -7,6 +7,69 @@ namespace CSweet.Agents.SoftwareDeveloper.Tests;
 public sealed class WorkspaceProgressTests
 {
     [Theory]
+    [InlineData("same", true)]
+    [InlineData("source", false)]
+    [InlineData("toolchain", false)]
+    [InlineData("legacy", false)]
+    [InlineData("dependency", false)]
+    [InlineData("assignment", false)]
+    [InlineData("failed", false)]
+    [InlineData("duplicate", false)]
+    [InlineData("review", false)]
+    [InlineData("restore", false)]
+    [InlineData("late-dependency", false)]
+    [InlineData("unavailable", false)]
+    [InlineData("browser", false)]
+    [InlineData("action", false)]
+    public async Task Recovery_binds_checks_to_the_assignment_and_inputs(string change, bool reuse)
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var runtime = new CSweet.Agent.SDK.AgentTestRuntime { Resources = new(4096, 8192, 0, ToolchainFingerprint: "guest-1") };
+            var workspace = new CSweet.Agent.SDK.GitWorkspaceResult(Guid.NewGuid(), Guid.NewGuid(), root.FullName,
+                Guid.NewGuid(), "InternalGit", "BranchOnly", new string('a', 40), "Ready", false);
+            var executor = new BatchExecutor((_, _) => 0);
+            await using var shell = new BoundedWorkspaceShell(executor, TimeSpan.FromSeconds(5));
+            WorkspaceProgress Create() => new(workspace.WorkItemId, (_, _) => Task.CompletedTask,
+                NullLogger.Instance, workspacePath: root.FullName);
+            var original = Create();
+            original.Validations.BindCheckpoint(workspace, 1, "stage", runtime.CreateContext(), true);
+            if (change == "unavailable")
+            {
+                using var large = File.Create(Path.Combine(root.CreateSubdirectory("node_modules").FullName, "large"));
+                large.SetLength(64L * 1024 * 1024 + 1);
+            }
+            var command = change switch
+            {
+                "browser" => "node scripts/verify-browser.mjs",
+                "action" => ActionVerification.Command,
+                _ => "node scripts/verify-restart.mjs"
+            };
+            await original.RunShellCoreAsync(shell, command, default);
+            var summary = original.Validations.Summary(root.FullName);
+            Assert.Single(summary.Validations);
+            if (change == "unavailable") Assert.Null(summary.EnvironmentFingerprint);
+            if (change == "source") File.WriteAllText(Path.Combine(root.FullName, "game.js"), "changed");
+            if (change == "dependency") File.WriteAllText(Path.Combine(root.CreateSubdirectory("node_modules").FullName, "dep"), "changed");
+            if (change == "toolchain") runtime.Resources = runtime.Resources! with { ToolchainFingerprint = "guest-2" };
+            if (change == "legacy") summary = summary with { EnvironmentFingerprint = null };
+            if (change == "failed") summary = summary with { Validations = [new(command, false, 1)] };
+            if (change == "duplicate") summary = summary with { Validations = [new(command, true, 0), new(command, false, 1)] };
+            var next = Create();
+            next.Validations.BindCheckpoint(workspace with { ResumeSummary = summary }, change == "assignment" ? 2 : 1,
+                "stage", runtime.CreateContext(), change != "review");
+            if (change == "restore") await next.RunShellCoreAsync(shell, "npm ci", default);
+            if (change == "late-dependency") File.WriteAllText(Path.Combine(root.CreateSubdirectory("node_modules").FullName, "dep"), "changed");
+            var count = executor.Calls;
+            var result = await next.RunShellCoreAsync(shell, command, default);
+            Assert.True(result.Succeeded);
+            Assert.Equal(count + (reuse ? 0 : 1), executor.Calls);
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Theory]
     [InlineData("grep -n launch scene.ts")]
     [InlineData("sed -n '1,2p' scene.ts")]
     public async Task Repeated_single_file_lookups_reuse_only_unchanged_successful_results(string command)
