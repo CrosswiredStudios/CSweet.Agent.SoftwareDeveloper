@@ -3,7 +3,7 @@
   <h1>Daniel Kim</h1>
   <p><strong>Software Developer @ C-Sweet · Turning approved requirements into reviewable, tested software</strong></p>
   <p>
-    First-party C-Sweet protocol-v2 agent · <code>com.csweet.software-developer</code> · v2.11.1
+    First-party C-Sweet protocol-v2 agent · <code>com.csweet.software-developer</code> · v2.11.2
   </p>
   <p><strong>Help build this future.</strong> <a href="https://ko-fi.com/O7F226H4A2">Support C-Sweet's development on Ko-fi.</a></p>
   <p>
@@ -56,14 +56,14 @@ block safely. This parser correction does not waive criteria or authorize histor
 First-party C-Sweet engineering agent that implements approved software requirements while keeping
 changes reviewable, tested, and aligned with the product plan.
 
-The package ID is `com.csweet.software-developer`; this implementation is version `2.11.1`
-and uses C-Sweet manifest protocol v2.
+The package ID is `com.csweet.software-developer`; this implementation is version `2.11.2`
+and uses C-Sweet manifest protocol v2. See [the 2.11.2 release notes](releases/2.11.2.md).
 
 The Linux development guest supplies Bash, Python 3 and procfs. The isolated launcher in
 `LinuxCommandScope` runs under the existing workspace account and closes child processes
 left behind by each command. A check that needs forced cleanup cannot pass. Browser scripts
 should throw on failed assertions, close resources in `finally` and set `process.exitCode`
-only after cleanup. See [the 2.11.1 release notes](releases/2.11.1.md).
+only after cleanup.
 
 ### Experience
 
@@ -150,6 +150,11 @@ repository-authorization, and availability failures follow operational escalatio
 This agent uses `Microsoft.Agents.AI.Harness` 1.15.0 because software implementation is typically a
 long, tool-driven task. The harness supplies the function-invocation loop, bounded iterations,
 context compaction, per-service-call history, todo tracking, and OpenTelemetry integration.
+
+Use `file_access_grep` to locate matching files and one-based line ranges. Scope the search by
+directory or glob and use `search_source_context` for symbols or `file_access_read_lines` for
+exact source. The model receives search results on the next response only. Later requests can
+search the current workspace again. Validation receipts remain separate from search history.
 
 C-Sweet remains the security and durability boundary:
 

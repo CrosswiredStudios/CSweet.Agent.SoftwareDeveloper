@@ -26,6 +26,92 @@ public sealed class DevelopmentEfficiencyTests
 
 #pragma warning disable MAAI001
     [Fact]
+    public async Task Workspace_search_preserves_scope_and_locations_independent_of_matching_line_size()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var store = new Utf8WorkspaceFileStore(root.FullName);
+            await store.WriteAsync("outside.ts", "needle");
+            await store.WriteAsync("code/unrelated.md", "needle");
+            await store.WriteAsync("code/only.ts", "NEEDLE\nneedle\nother\nneedle needle");
+            async Task<string> LocateAsync()
+            {
+                var match = Assert.Single(await store.SearchAsync("code", "need[l]e", "*.ts", true));
+                // The provider prepends the search directory when exposing this store result.
+                Assert.Equal("only.ts", match.FileName);
+                Assert.Empty(match.MatchingLines);
+                return match.Snippet;
+            }
+            var small = await LocateAsync();
+            Assert.Equal("Matching lines: 1-2, 4", small);
+            await store.WriteAsync("code/only.ts", "NEEDLE\nneedle\nother\n" + new string('z', 3_653_903) + "needle");
+            Assert.Equal(small, await LocateAsync());
+            await store.WriteAsync("code/only.ts", string.Concat(Enumerable.Repeat("needle\n", 18000)));
+            Assert.Equal("Matching lines: 1-18000", await LocateAsync());
+            Assert.Empty(await store.SearchAsync("code", "absent", "*.ts", true));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
+    public void Focused_search_centers_long_line_excerpts_on_the_requested_symbols()
+    {
+        var filler = new string('z', 12000);
+        var line = $"unrelated{filler}firstSymbol nearby{filler}unrelated{filler}lastSymbol";
+        var result = SourceInspection.Context(line, ["nearby", "lastSymbol", "firstSymbol"], 1, default);
+        Assert.Contains("1: …", result);
+        Assert.Contains("firstSymbol nearby", result);
+        Assert.EndsWith("lastSymbol", result.TrimEnd());
+        Assert.DoesNotContain("unrelated", result);
+        Assert.Equal(2, result.Split("firstSymbol nearby").Length);
+    }
+
+    [Fact]
+    public void Numbered_shell_lookups_keep_locations_without_replaying_the_line_or_altering_validation()
+    {
+        var raw = "2:unrelatedPayload\n3:needle\n8:needle";
+        var result = new Microsoft.Agents.AI.Tools.Shell.ShellResult(raw, "", 0, TimeSpan.Zero, false);
+        const string command = "rg -n needle config.json";
+        var displayed = SourceInspection.FormatForModel(command, result, default);
+        Assert.Contains("2-3, 8", displayed);
+        Assert.DoesNotContain("unrelatedPayload", displayed);
+        Assert.Equal(raw, result.Stdout);
+        Assert.Contains("unrelatedPayload", SourceInspection.FormatForModel(command + " | sort", result, default));
+        Assert.Contains("unrelatedPayload", SourceInspection.FormatForModel("npm test", result, default));
+        Assert.True(SearchHistory.IsSearch(new FunctionCallContent("lookup", "execute_workspace_command",
+            new Dictionary<string, object?> { ["command"] = command })));
+    }
+
+    [Fact]
+    public void Only_current_search_results_are_sent_even_for_mixed_batches_and_reused_call_ids()
+    {
+        var reasoning = new TextReasoningContent("Keep the interface.");
+        var validation = new FunctionResultContent("check", "passing verification");
+        var old = new FunctionResultContent("search", "old matching lines");
+        var fresh = new FunctionResultContent("search", "fresh excerpt");
+        var history = new List<ChatMessage>
+        {
+            new(ChatRole.Assistant, [reasoning, new FunctionCallContent("search", "file_access_grep"),
+                new FunctionCallContent("check", "execute_workspace_command")]),
+            new(ChatRole.Tool, [validation, old]),
+            new(ChatRole.Assistant, [new FunctionCallContent("search", "search_source_context")]),
+            new(ChatRole.Tool, [fresh])
+        };
+        var request = SearchHistory.ForModel(history);
+        Assert.Same(history[0], request[0]);
+        Assert.Same(validation, request[1].Contents[0]);
+        var retired = Assert.IsType<FunctionResultContent>(request[1].Contents[1]);
+        Assert.Equal("search", retired.CallId);
+        Assert.Equal(SearchHistory.Retired, retired.Result);
+        Assert.Same(fresh, request[3].Contents[0]);
+        Assert.Same(old, history[1].Contents[1]);
+        history.Add(new(ChatRole.User, "Continue from the checkpoint."));
+        var resumed = SearchHistory.ForModel(history);
+        Assert.Equal(SearchHistory.Retired, Assert.IsType<FunctionResultContent>(resumed[3].Contents[0]).Result);
+    }
+
+    [Fact]
     public async Task Completed_reasoning_is_retired_before_clipping_source_and_preserves_recent_protocol()
     {
         var history = new CompactionMessageIndex([], null);

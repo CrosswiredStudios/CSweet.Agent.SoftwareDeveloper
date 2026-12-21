@@ -64,14 +64,15 @@ internal sealed class DirectImplementationService(
 
             using var chatClient = await _chatClients.CreateAsync(context, cancellationToken, ModelCallKinds.Implementation);
 
-            AIAgent harness = chatClient.AsHarnessAgent(await CalendarHarness.ConfigureAsync(context, 
-                SoftwareDeveloperHarness.CreateOptions(
-                    context.Identity?.DisplayName ?? SoftwareDeveloperProfile.DisplayName,
-                    workspacePath,
-                    shell,
-                    _settings.GetString("customInstructions"),
-                    maxContextWindowTokens,
-                    maxOutputTokens), cancellationToken));
+            var options = SoftwareDeveloperHarness.CreateOptions(
+                context.Identity?.DisplayName ?? SoftwareDeveloperProfile.DisplayName,
+                workspacePath,
+                shell,
+                _settings.GetString("customInstructions"),
+                maxContextWindowTokens,
+                maxOutputTokens);
+            options.ChatOptions!.Tools!.Add(AIFunctionFactory.Create(new SourceInspection(workspacePath).SearchAsync, "search_source_context"));
+            AIAgent harness = chatClient.AsHarnessAgent(await CalendarHarness.ConfigureAsync(context, options, cancellationToken));
 
             await context.ReportProgressAsync(
                 new

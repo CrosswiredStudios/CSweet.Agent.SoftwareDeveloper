@@ -20,8 +20,25 @@ internal sealed class Utf8WorkspaceFileStore(string root) : AgentFileStore
     public override Task<bool> DeleteAsync(string path, CancellationToken cancellationToken = default) => _inner.DeleteAsync(path, cancellationToken);
     public override Task<bool> FileExistsAsync(string path, CancellationToken cancellationToken = default) => _inner.FileExistsAsync(path, cancellationToken);
     public override Task<IReadOnlyList<FileStoreEntry>> ListChildrenAsync(string directory, CancellationToken cancellationToken = default) => _inner.ListChildrenAsync(directory, cancellationToken);
-    public override Task<IReadOnlyList<FileSearchResult>> SearchAsync(string directory, string regexPattern, string? globPattern = null,
-        bool recursive = false, CancellationToken cancellationToken = default) => _inner.SearchAsync(directory, regexPattern, globPattern, recursive, cancellationToken);
+    public override async Task<IReadOnlyList<FileSearchResult>> SearchAsync(string directory, string regexPattern, string? globPattern = null,
+        bool recursive = false, CancellationToken cancellationToken = default)
+    {
+        var hits = await _inner.SearchAsync(directory, regexPattern, globPattern, recursive, cancellationToken);
+        // Project before the framework serializes verbatim lines (which can be whole generated files).
+        var locations = new List<FileSearchResult>(hits.Count);
+        foreach (var hit in hits)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            locations.Add(new FileSearchResult
+            {
+                FileName = hit.FileName,
+                Snippet = "Matching lines: " + SourceInspection.LineRanges(hit.MatchingLines.Select(m => m.LineNumber), cancellationToken),
+                MatchingLines = []
+            });
+        }
+        return locations;
+    }
+
     public override Task CreateDirectoryAsync(string path, CancellationToken cancellationToken = default) => _inner.CreateDirectoryAsync(path, cancellationToken);
 }
 #pragma warning restore MAAI001

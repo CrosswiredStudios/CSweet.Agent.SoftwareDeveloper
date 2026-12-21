@@ -101,7 +101,7 @@ internal sealed class BoundedWorkspaceShell(ShellExecutor inner, TimeSpan timeou
 
     private async Task<string> RunForModelAsync(string command, CancellationToken token)
     {
-        try { return (await RunAsync(command, token)).FormatForModel(); }
+        try { return SourceInspection.FormatForModel(command, await RunAsync(command, token), token); }
         catch (WorkspaceCommandPolicyException error) when (!error.RecoveryExhausted)
         {
             return error.Message;

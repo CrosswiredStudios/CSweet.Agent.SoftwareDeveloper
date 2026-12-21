@@ -50,13 +50,13 @@ internal sealed class PhasedChatClient(string defaultKind, Func<string, Cancella
 
     public async Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null,
         CancellationToken cancellationToken = default) =>
-        await (await ClientAsync(Kind, cancellationToken)).GetResponseAsync(messages, options, cancellationToken);
+        await (await ClientAsync(Kind, cancellationToken)).GetResponseAsync(SearchHistory.ForModel(messages), options, cancellationToken);
 
     public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages,
         ChatOptions? options = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var client = await ClientAsync(Kind, cancellationToken);
-        await foreach (var update in client.GetStreamingResponseAsync(messages, options, cancellationToken))
+        await foreach (var update in client.GetStreamingResponseAsync(SearchHistory.ForModel(messages), options, cancellationToken))
             yield return update;
     }
 

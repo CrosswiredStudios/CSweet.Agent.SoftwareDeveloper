@@ -54,8 +54,9 @@ internal sealed class CompletedExchangeStrategy() : CompactionStrategy(
             var observationIndex = i;
             if (!string.IsNullOrWhiteSpace(output))
                 index.InsertGroup(observationIndex++, CompactionGroupKind.AssistantText, [new(ChatRole.Assistant, output)], group.TurnIndex);
-            if (calls.Length == 0) continue;
-            var observations = calls.Select(call => new
+            var retained = calls.Where(call => !SearchHistory.IsSearch(call)).ToArray();
+            if (retained.Length == 0) continue;
+            var observations = retained.Select(call => new
             {
                 tool = call.Name,
                 file = call.Arguments?.TryGetValue("fileName", out var path) == true ? path?.ToString() : null,
@@ -76,7 +77,7 @@ internal sealed class CompletedExchangeStrategy() : CompactionStrategy(
     private static string Excerpt(FunctionResultContent result, string tool)
     {
         var text = result.Result as string ?? JsonSerializer.Serialize(result.Result);
-        var limit = tool is "file_access_read" or "file_access_read_lines" or "search_source_context" ? 12_000 : 1024;
+        var limit = tool is "file_access_read" or "file_access_read_lines" ? 12_000 : 1024;
         return Shorten(text, limit);
     }
 

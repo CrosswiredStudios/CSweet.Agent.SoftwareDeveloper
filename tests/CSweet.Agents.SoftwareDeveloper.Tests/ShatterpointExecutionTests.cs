@@ -76,6 +76,10 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     public Task Completed_exchange_retains_source_and_decision_in_the_next_model_request() =>
         RunAssignedAsync(true, "compact-history");
 
+    [Fact, Trait("Category", "AgentHarness")]
+    public Task Workspace_search_shows_locations_once_then_publishes_a_verified_edit() =>
+        RunAssignedAsync(true, "search-history");
+
     private sealed class LiveRecoveryFactAttribute : FactAttribute
     {
         public LiveRecoveryFactAttribute()
@@ -344,6 +348,14 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     process.exit(1);
                 }
                 """;
+        }
+        if (mode == "search-history")
+        {
+            var record = "UNRELATED_PAYLOAD" + new string('x', 224_099) + " lookupKey";
+            for (var index = 0; index < 13; index++)
+                fixture[$"evidence/report-{index}.md"] = $"Report {index}\n{record}\n";
+            fixture["evidence/lookup.ts"] = string.Concat(Enumerable.Repeat("// source\n", 18000)) +
+                "const lookupKey = 'TARGET_VALUE';\n// lookupKey\n// gap\nuse(lookupKey);";
         }
         if (mode == "large-read") fixture["scenario-loader.ts"] = string.Concat(Enumerable.Repeat("// scene\n", 18000)) + "const launchGate = false;";
         if (mode == "line-zero") fixture[module] += string.Concat(Enumerable.Repeat("\n# retained source", 3955));
@@ -1055,7 +1067,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             }
             var validation = Assert.Single(Assert.Single(publications).Validations!);
             Assert.True(validation.Command == command && validation.Succeeded && validation.ExitCode == 0);
-            if (mode is "record-export" or "large-read" or "line-zero" or "stale-line" or "queue-cleared" or "compact-history") return; // The single publication carries the successful check.
+            if (mode is "record-export" or "large-read" or "line-zero" or "stale-line" or "queue-cleared" or "compact-history" or "search-history") return; // The single publication carries the successful check.
             if (mode is "tool-limit" or "empty-stop")
             {
                 if (mode == "empty-stop")
@@ -1215,6 +1227,38 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 }
                 else if (calls == 5) action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
                     summary = "Checked cleanup after a failed assertion and a passing run.", changedFiles = new[] { module }, validations = new[] { new { command } }
+                }));
+                else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
+            }
+            else if (mode == "search-history")
+            {
+                var history = string.Join("\n", messages.Select(m => m.Text).Concat(
+                    messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>().Select(r => r.Result?.ToString())));
+                Assert.DoesNotContain("UNRELATED_PAYLOAD", history);
+                Assert.DoesNotContain(new string('x', 500), history);
+                if (calls != 4) Assert.DoesNotContain("TARGET_VALUE", history);
+                if (calls > 3) Assert.DoesNotContain("Matching lines:", history);
+                if (calls == 2)
+                {
+                    yield return new(ChatRole.Assistant, [new TextReasoningContent(new string('r', 4000)),
+                        Call("file_access_grep", new { regexPattern = "lookup[Kk]ey", directory = "evidence" })]);
+                    yield break;
+                }
+                if (calls == 3)
+                {
+                    for (var index = 0; index < 13; index++) Assert.Contains($"report-{index}.md", observed);
+                    Assert.Contains("evidence/lookup.ts", observed);
+                    Assert.Contains("Matching lines: 18001-18002, 18004", observed);
+                    action = Call("search_source_context", new { fileName = "evidence/lookup.ts", terms = new[] { "lookupKey" } });
+                }
+                else if (calls == 4)
+                {
+                    Assert.Contains("18001: const lookupKey = 'TARGET_VALUE'", observed);
+                    action = Write(module, "def create_player(): return 1\n");
+                }
+                else if (calls == 5) action = Call("execute_workspace_command", new { command });
+                else if (calls == 6) action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
+                    summary = "Verified targeted edit", changedFiles = new[] { module }, validations = new[] { new { command } }
                 }));
                 else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
             }

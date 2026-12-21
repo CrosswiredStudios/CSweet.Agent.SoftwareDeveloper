@@ -168,7 +168,7 @@ internal sealed class WorkspaceProgress(Guid itemId, Func<object, CancellationTo
             throw;
         }
         var duration = ElapsedMilliseconds(started);
-        var formatted = result.FormatForModel();
+        var formatted = SourceInspection.FormatForModel(command, result, token);
         await PublishAsync(operation, label, result.TimedOut ? "timed out" : result.ExitCode == 0 ? "succeeded" : "failed",
             result.ExitCode, repeated, token, durationMs: duration, outputCharacters: formatted.Length);
         if (source is not null) Validations.Record(command, result, source);
