@@ -1118,6 +1118,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             if (mode == "work-input")
             {
                 Assert.Contains(options!.Tools!.OfType<AIFunction>(), x => x.Name == "request_work_input");
+                Assert.Contains(options.Tools!, x => x.Name == "git_blame");
+                Assert.Contains(options.Tools!, x => x.Name == "git_show");
                 if (calls == 1) yield return new(ChatRole.Assistant, [Call("request_work_input", new { question = "Which input format was approved?" })]);
                 else yield return new(ChatRole.Assistant, "Waiting for the requested input.");
                 yield break;

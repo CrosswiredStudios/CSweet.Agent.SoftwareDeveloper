@@ -140,6 +140,7 @@ internal sealed partial class PersonalDevelopmentService
                 var browser = new BrowserSmokeCheck.Session(root, progress, shell,
                     token => context.Platform.Git.UploadCheckpointAsync(workspace, 1, token,
                         resumeSummary: progress.Validations.Summary(root)));
+                context.Platform.Git.History(workspace, 1).Attach(options.ChatOptions);
                 options.ChatOptions.Tools.Add(browser.Tool());
                 var harness = progress.Attach(workflow.CreateHarness(client, options));
                 var session = await harness.CreateSessionAsync(ct);

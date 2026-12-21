@@ -301,6 +301,7 @@ internal sealed partial class AssignedDevelopmentService(
         harnessOptions.ChatOptions!.Tools = [progress.ShellTool(shell), progress.ShellBatchTool(shell,
             token => context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, token,
                 resumeSummary: progress.Validations.Summary(workspacePath))), sizing.Tool(shell)];
+        context.Platform.Git.History(workspace, assignmentRevision).Attach(harnessOptions.ChatOptions);
         if (repair is not null) harnessOptions.ChatOptions.Tools.Add(progress.TimeoutRecheckTool(shell, repair));
         if (dependencyPlans.Any(p => p.Content.Length > DocumentPageCharacters))
             harnessOptions.ChatOptions.Tools.Add(DependencyReader(dependencyPlans));
