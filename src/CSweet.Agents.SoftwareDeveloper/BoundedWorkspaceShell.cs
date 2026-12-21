@@ -59,6 +59,7 @@ internal sealed class BoundedWorkspaceShell(ShellExecutor inner, TimeSpan timeou
             if (AfterCommand is not null) await AfterCommand(command, result, cancellationToken);
             return result;
         }
+        catch (WorkspaceCommandTerminationException) { throw Stop(true); }
         catch (Exception error) when (error is TimeoutException or OperationCanceledException)
         {
             // Cancellation callbacks can block synchronously. Bound their completion too.
@@ -68,6 +69,7 @@ internal sealed class BoundedWorkspaceShell(ShellExecutor inner, TimeSpan timeou
             catch (Exception) { Observe(execution); throw Stop(true); }
             try { await execution.WaitAsync(_cleanupGrace); }
             catch (OperationCanceledException) { /* Expected after a confirmed cancelled command. */ }
+            catch (WorkspaceCommandTerminationException) { throw Stop(true); }
             catch (TimeoutException)
             {
                 // Observe a late fault without awaiting an unbounded cleanup path.

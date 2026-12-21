@@ -16,6 +16,46 @@ public sealed class BrowserDeliveryRecipeTests
         }
     }
 
+    [ChromiumFact]
+    public async Task Ticket24_browser_callback_cannot_exit_successfully_before_cleanup()
+    {
+        var root = Directory.CreateTempSubdirectory("csweet-browser-exit-");
+        try
+        {
+            await BrowserDeliveryRecipe.PrepareGuidanceAsync(root.FullName, default);
+            await File.WriteAllTextAsync(Path.Combine(root.FullName, "exit.mjs"), """
+                import child from 'node:child_process';
+                import {syncBuiltinESMExports} from 'node:module';
+                import {writeFileSync} from 'node:fs';
+                const spawn = child.spawn;
+                child.spawn = (...args) => {
+                  const browser = spawn(...args);
+                  writeFileSync('browser.pid', String(browser.pid));
+                  return browser;
+                };
+                syncBuiltinESMExports();
+                const {withBrowserPage} = await import('./.csweet/browser-record.mjs');
+                await withBrowserPage('data:text/html,<p>test</p>', () => process.exit(0));
+                """);
+            var start = new ProcessStartInfo("node", "exit.mjs") { WorkingDirectory = root.FullName, UseShellExecute = false,
+                CreateNoWindow = true, RedirectStandardError = true };
+            start.Environment["CHROMIUM_PATH"] = ChromiumFactAttribute.Executable;
+            start.Environment["TEMP"] = start.Environment["TMPDIR"] = root.FullName;
+            using var process = Process.Start(start)!;
+            var errors = process.StandardError.ReadToEndAsync();
+            try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60)); }
+            finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
+            Assert.Contains("exited before cleanup", await errors.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.NotEqual(0, process.ExitCode);
+            var id = int.Parse(await File.ReadAllTextAsync(Path.Combine(root.FullName, "browser.pid")));
+            Process? surviving;
+            try { surviving = Process.GetProcessById(id); }
+            catch (ArgumentException) { return; }
+            using (surviving) await surviving.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally { root.Delete(true); }
+    }
+
     internal const string AnimatedRecordPage = """
         <pre id="record"></pre><script>
         let frames = 0;

@@ -85,6 +85,47 @@ public sealed class WorkspaceShellTests
         finally { Directory.Delete(root, true); }
     }
 
+    [Theory]
+    [InlineData(0, 125)]
+    [InlineData(7, 7)]
+    public void Leftovers_invalidate_success_and_preserve_failure_diagnostics(int original, int expected)
+    {
+        var result = LinuxCommandScope.WithCleanupFeedback(new("out", "assertion", original, TimeSpan.Zero, false));
+        Assert.Equal(expected, result.ExitCode);
+        Assert.Contains("workspace.command.leftovers", result.FormatForModel());
+        Assert.Contains("assertion", result.Stderr);
+        Assert.Contains("process.exitCode", result.Stderr);
+    }
+
+    private sealed class LinuxFactAttribute : FactAttribute
+    {
+        public LinuxFactAttribute() { if (!OperatingSystem.IsLinux()) Skip = "Requires the Linux development guest."; }
+    }
+
+    [LinuxFact]
+    public async Task Detached_children_are_reaped_on_success_failure_and_cancellation_without_touching_other_commands()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        using var other = System.Diagnostics.Process.Start("sleep", "60")!;
+        try
+        {
+            await using var shell = SoftwareDeveloperHarness.CreateShell(root.FullName);
+            foreach (var exit in new[] { 0, 3 })
+            {
+                var result = await shell.RunAsync($"setsid sleep 45 & echo $! > owned; exit {exit}");
+                Assert.Equal(exit == 0 ? 125 : exit, result.ExitCode);
+                Assert.Contains("workspace.command.leftovers", result.Stderr);
+                Assert.False(Directory.Exists("/proc/" + File.ReadAllText(Path.Combine(root.FullName, "owned")).Trim()));
+            }
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                shell.RunAsync("setsid sleep 45 & echo $! > cancelled; wait", stop.Token));
+            Assert.False(Directory.Exists("/proc/" + File.ReadAllText(Path.Combine(root.FullName, "cancelled")).Trim()));
+            Assert.False(other.HasExited);
+        }
+        finally { if (!other.HasExited) other.Kill(); root.Delete(true); }
+    }
+
     private sealed class PolicySpyShell : ShellExecutor
     {
         public int Calls;

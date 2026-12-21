@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { on, once } from 'node:events';
+import { writeSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -62,7 +63,20 @@ export async function withBrowserPage(pageUrl, run, timeoutMs = 45000, action = 
     '--disable-dev-shm-usage', '--disable-background-timer-throttling',
     ...(process.platform === 'linux' && process.getuid?.() === 0 ? ['--no-sandbox'] : []),
     ...launchArgs, '--user-data-dir=' + profile, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
-  const closed = new Promise(resolve => browser.once('close', resolve));
+  // A callback can terminate Node before finally runs. Only synchronous work is
+  // possible at exit. The Linux command supervisor also reaps detached descendants.
+  function stopOnExit() {
+    if (!browser.pid || browser.exitCode !== null || browser.signalCode !== null) return;
+    if (!process.exitCode) process.exitCode = 1;
+    try { browser.kill('SIGKILL'); } catch { /* The browser may already have exited. */ }
+    try { writeSync(2, 'Browser check exited before cleanup. Throw inside the callback and set process.exitCode after cleanup. Rerun this check.\n'); }
+    catch { /* stderr may be closed. */ }
+  }
+  process.once('exit', stopOnExit);
+  const closed = new Promise(resolve => browser.once('close', () => {
+    process.off('exit', stopOnExit);
+    resolve();
+  }));
   browser.once('error', error => controller.abort(error));
   let stderr = '';
   browser.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-2000); });

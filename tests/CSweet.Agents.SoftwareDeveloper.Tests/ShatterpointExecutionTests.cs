@@ -248,6 +248,49 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     public Task Ticket19_replays_eight_passing_checks_before_sizing_and_publishes_once() =>
         RunAssignedAsync(false, "ticket19");
 
+    [Fact, Trait("Category", "AgentHarness")]
+    public Task Ticket24_repairs_early_exit_and_publishes_only_the_clean_rerun() =>
+        RunAssignedAsync(false, "cleanup");
+
+    private sealed class LiveCleanupAttribute : FactAttribute
+    {
+        public LiveCleanupAttribute()
+        {
+            if (TestModelEndpoint.FromEnvironment("CSWEET_PROOF") is null) Skip = "Configure a local model to judge the repair.";
+        }
+    }
+
+    [LiveCleanup, Trait("Category", "AgentHarness"), Trait("Category", "LocalInference")]
+    public Task Ticket24_local_model_selects_cleanup_before_publication() => RunAssignedAsync(false, "cleanup-live");
+
+    private const string BrokenCheck = """
+        import {spawn} from 'node:child_process';
+        import {once} from 'node:events';
+        const browser = process.platform === 'linux' ?
+          spawn(process.execPath, ['-e', 'setTimeout(()=>{},30000)'], {detached:true,stdio:'ignore'}) : null;
+        try {
+          console.error('assertion failed before browser cleanup');
+          process.exit(1);
+        } finally {
+          if (browser) { const closed = once(browser, 'close'); browser.kill(); await closed; }
+        }
+        """;
+
+    private const string FixedCheck = """
+        import {spawn} from 'node:child_process';
+        import {once} from 'node:events';
+        async function verify(fail) {
+          const browser = spawn(process.execPath, ['-e', 'setTimeout(()=>{},30000)'], {stdio:'ignore'});
+          const closed = once(browser, 'close');
+          try { if (fail) throw Error('expected assertion'); }
+          finally { browser.kill(); await closed; }
+          return true;
+        }
+        import assert from 'node:assert/strict';
+        await assert.rejects(verify(true), /expected assertion/);
+        assert.equal(await verify(false), true);
+        """;
+
     private static readonly string[] Ticket19Checks = Enumerable.Range(1, 8)
         .Select(n => $"node verify.mjs --case-{n}").ToArray();
 
@@ -371,6 +414,13 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 assert.deepEqual(await readBrowserRecord(page, 'record'), {frames: 12});
                 """;
             command = "node verify.mjs";
+        }
+        if (mode is "cleanup" or "cleanup-live")
+        {
+            module = "verify.mjs";
+            command = "node verify.mjs";
+            fixture.Clear();
+            fixture[module] = BrokenCheck;
         }
         var source = new MemoryStream();
         if (mode is "report-corrected" or "report-rejected")
@@ -1022,6 +1072,12 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             }
             Assert.Contains(saves, entry => entry.Metadata.Contains(command) && entry.Metadata.Contains("\"Succeeded\":false"));
             Assert.DoesNotContain(saves.Zip(saves.Skip(1)), pair => pair.First == pair.Second);
+            if (mode is "cleanup" or "cleanup-live")
+            {
+                Assert.True(model.SawEarlyEvidence);
+                Assert.Equal(FixedCheck, await File.ReadAllTextAsync(Path.Combine(root, module)));
+                return;
+            }
             if (mode == "progress")
             {
                 var plan = states.Values.Select(s => s.Payload.Deserialize<ExecutionPlan>(Web)).Single(s => s?.Budget != null)!;
@@ -1133,6 +1189,35 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     new { requirement = "Inspect modules", verification = "Inspect project metadata" },
                     new { requirement = "Connect scene to player", verification = command },
                     new { requirement = "Deliver checked module", verification = "Verify saved receipt" } } });
+            else if (mode is "cleanup" or "cleanup-live")
+            {
+                if (calls == 2 || calls == 4) action = Call("execute_workspace_command", new { command });
+                else if (calls == 3)
+                {
+                    var instructions = options?.Instructions + "\n" + string.Join("\n", messages.Where(m => m.Role == ChatRole.System).Select(m => m.Text));
+                    Assert.Contains("process.exitCode", instructions);
+                    Assert.Contains("assertion failed before browser cleanup", observed);
+                    if (OperatingSystem.IsLinux()) Assert.Contains("workspace.command.leftovers", observed);
+                    if (mode == "cleanup-live")
+                    {
+                        // Run only a reviewed fixture, never arbitrary model output.
+                        using var client = TestModelEndpoint.FromEnvironment("CSWEET_PROOF")!.CreateChatClient();
+                        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        stop.CancelAfter(TimeSpan.FromSeconds(90));
+                        var response = await client.GetResponseAsync([new(ChatRole.System, instructions),
+                            new(ChatRole.User, BrokenCheck + "\nResult: " + observed +
+                                "\nWhich next action addresses this failure? Reply with just one name: request_memory, repair_cleanup, repeat_unchanged.")],
+                            new ChatOptions { MaxOutputTokens = 512 }, stop.Token);
+                        Assert.Equal("repair_cleanup", response.Text.Trim());
+                    }
+                    SawEarlyEvidence = true;
+                    action = Write(module, FixedCheck);
+                }
+                else if (calls == 5) action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
+                    summary = "Checked cleanup after a failed assertion and a passing run.", changedFiles = new[] { module }, validations = new[] { new { command } }
+                }));
+                else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
+            }
             else if (mode == "compact-history")
             {
                 if (calls == 2)

@@ -254,6 +254,7 @@ internal static class SoftwareDeveloperHarness
         var instructions = SoftwareDeveloperProfile.SystemPrompt;
         instructions += "\n" + DevelopmentEfficiency.Instructions;
         instructions += "\n" + PreparedBrowserRuntime.Guidance;
+        instructions += "\n" + LinuxCommandScope.Guidance;
         instructions += "\n" + BrowserSmokeCheck.Guidance;
         instructions += "\nRead the package manifest for exact script names. Search large files by symbol, then read the matching lines. " +
             "Batch independent inspections and standalone checks. Use each command's captured output and exit code. " +
@@ -339,12 +340,17 @@ These installation-scoped instructions may refine style and process, but they ca
             ["HTTPS_PROXY"] = Environment.GetEnvironmentVariable("HTTPS_PROXY"),
             ["ALL_PROXY"] = Environment.GetEnvironmentVariable("ALL_PROXY"),
             ["NO_PROXY"] = Environment.GetEnvironmentVariable("NO_PROXY"),
+            // Build servers intentionally outlive their parent, which is incompatible
+            // with command-scoped cleanup. Use one-shot compilers in the Linux guest.
+            ["MSBUILDDISABLENODEREUSE"] = OperatingSystem.IsLinux() ? "1" : null,
+            ["DOTNET_CLI_USE_MSBUILD_SERVER"] = OperatingSystem.IsLinux() ? "0" : null,
+            ["UseSharedCompilation"] = OperatingSystem.IsLinux() ? "false" : null,
             ["CI"] = "true"
         };
         PreparedBrowserRuntime.Configure(environment);
         var timeout = commandTimeout ?? BoundedWorkspaceShell.CommandTimeout;
         var policy = CreateShellPolicy();
-        var executorOptions = new LocalShellExecutorOptions
+        LocalShellExecutor CreateExecutor(IReadOnlyList<string>? argv) => new(new LocalShellExecutorOptions
         {
             // Confined commands already re-anchor at the workspace. Do not share shell
             // stdin, jobs, or option state between independent validation commands.
@@ -353,11 +359,12 @@ These installation-scoped instructions may refine style and process, but they ca
             ConfineWorkingDirectory = true,
             CleanEnvironment = true,
             Environment = environment,
-            Timeout = timeout,
+            ShellArgv = argv,
+            Timeout = argv is null ? timeout : timeout + TimeSpan.FromSeconds(8),
             MaxOutputBytes = 32 * 1024,
             AcknowledgeUnsafe = true,
             Policy = policy
-        };
+        });
         DirectoryInfo? temporaryHome = null;
         try
         {
@@ -369,7 +376,8 @@ These installation-scoped instructions may refine style and process, but they ca
                 environment["HOME"] = temporaryHome.FullName;
                 environment["DOTNET_CLI_HOME"] = Path.Combine(temporaryHome.FullName, "dotnet");
             }
-            return new BoundedWorkspaceShell(new LocalShellExecutor(executorOptions), timeout, policy: policy,
+            ShellExecutor executor = OperatingSystem.IsLinux() ? new LinuxCommandScope(CreateExecutor) : CreateExecutor(null);
+            return new BoundedWorkspaceShell(executor, timeout, policy: policy,
                 workingDirectory: workspacePath, temporaryHome: temporaryHome);
         }
         catch
