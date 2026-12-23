@@ -55,12 +55,15 @@ public sealed class BrowserDeliveryRecipeTests
         }
         finally
         {
-            // Windows can keep Chromium's profile handles open briefly after the process exits.
-            // Only retry sharing violations during fixture teardown, never the exit assertions.
+            // Chromium helpers can finish writing the Linux profile after the browser PID exits.
+            // Retry only fixture teardown for at most a second. The exit assertions run once.
             for (var retry = 0; ; retry++)
             {
                 try { root.Delete(true); break; }
-                catch (IOException e) when (OperatingSystem.IsWindows() && (e.HResult & 0xffff) == 32 && retry < 10)
+                catch (IOException e) when (retry < 10 &&
+                    ((OperatingSystem.IsWindows() && (e.HResult & 0xffff) == 32) ||
+                     (OperatingSystem.IsLinux() && Directory.Exists(root.FullName) &&
+                      Directory.EnumerateDirectories(root.FullName, "csweet-record-*").Any())))
                 {
                     await Task.Delay(100);
                 }
