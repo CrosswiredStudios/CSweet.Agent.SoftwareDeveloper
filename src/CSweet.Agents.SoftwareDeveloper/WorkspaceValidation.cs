@@ -207,8 +207,8 @@ internal sealed class WorkspaceValidation
                 {
                     // The command's exit code describes a different tree. A bounded repair can
                     // validate the real output without regenerating the files it is publishing.
-                    return outcome with { Validations = [new(declared.Command, false, -1,
-                        "This check rewrote source or evidence during final verification. Keep the generated output and use a read-only validation on it, or direct fresh captures to temporary storage.")] };
+                    return outcome with { MutatingCheck = declared.Command,
+                        Validations = [new(declared.Command, false, -1, EvidenceMutationException.Guidance)] };
                 }
                 Record(declared.Command, result, source);
                 receipt = _receipts[declared.Command];

@@ -305,6 +305,14 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         return Assert.IsType<AgentWorkResult>(observed);
     }
 
+    [Theory, Trait("Category", "AgentHarness")]
+    [InlineData("mutation-blocked")]
+    [InlineData("mutation-corrected")]
+    public Task Evidence_writer_requires_a_read_only_check_before_publication(string mode) => RunAssignedAsync(true, mode);
+
+    [LiveRecoveryFact, Trait("Category", "AgentHarness"), Trait("Category", "LiveModel")]
+    public Task Live_repair_chooses_a_read_only_check_and_publishes() => RunAssignedAsync(true, "mutation-live");
+
     internal async Task RunAssignedAsync(bool python, string? mode = null, WorkExecutionAssignment? delivery = null,
         Action<AgentWorkResult>? report = null, byte[]? restore = null, Action<byte[]>? save = null,
         VerificationTrial? trial = null, InvoiceFixture? invoice = null)
@@ -321,6 +329,12 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             [module] = python ? "# initial module" : "// initial module"
         };
         if (unchanged) fixture[module] = "def create_player(): return 1\n";
+        if (mode?.StartsWith("mutation-", StringComparison.Ordinal) == true)
+        {
+            fixture["record.md"] = "measured=1084\n";
+            fixture["regenerate.mjs"] = "import {appendFileSync} from 'node:fs';appendFileSync('record.md','\\n');";
+            fixture["verify.mjs"] = "import {readFileSync} from 'node:fs';if (readFileSync('record.md','utf8').trim() !== 'measured=1084') process.exit(1);";
+        }
         if (mode == "pipeline") fixture["public/index.html"] = "Hello";
         if (mode?.StartsWith("review-", StringComparison.Ordinal) == true)
         {
@@ -405,6 +419,13 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     """;
                 fixture["observations/earlier.md"] = old;
                 fixture["observations/archive.md"] = "<!-- csweet:observed:historical -->\n" + old;
+                // This fails on the inherited record. Submission must generate the authoritative
+                // block before the project assertion, then leave the block alone.
+                fixture["read-record.cjs"] = """
+                    const record = require('node:fs').readFileSync('observations/earlier.md', 'utf8');
+                    if (record.includes('"build":"old"') || !record.includes('retry-key') ||
+                        record.split('<!-- csweet:observed:begin -->').length !== 2) process.exit(1);
+                    """;
             }
             command = "pnpm run build";
             if (submission)
@@ -743,6 +764,27 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             try { result = await host.ExecuteCapabilityAsync(WorkManagementCapabilityNames.ExecutionRun, assignment); }
             finally { output.WriteLine(model.LastCheck); }
             report?.Invoke(result);
+            if (mode?.StartsWith("mutation-", StringComparison.Ordinal) == true)
+            {
+                Assert.True(result.Succeeded, result.Error);
+                var submissionResult = result.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
+                if (mode == "mutation-blocked")
+                {
+                    Assert.True(submissionResult.Disposition == WorkExecutionDispositions.Blocked, submissionResult.Summary);
+                    Assert.Equal("development.verification_mutation", Assert.Single(submissionResult.Diagnostics));
+                    Assert.Equal(saves.Last().Digest, Assert.Single(submissionResult.Evidence).Value);
+                    Assert.Equal(assignment.AssignmentRevision, submissionResult.Output.GetProperty("assignmentRevision").GetInt64());
+                    Assert.Empty(publications);
+                }
+                else
+                {
+                    Assert.True(submissionResult.OutcomeCode == "code-published", submissionResult.Summary);
+                    var checks = Assert.Single(publications).Validations!;
+                    Assert.Contains(checks, c => c.Command == "node verify.mjs" && c.Succeeded);
+                    Assert.DoesNotContain(checks, c => c.Command == "node regenerate.mjs");
+                }
+                return;
+            }
             if (mode == "pipeline")
             {
                 Assert.True(result.Succeeded, result.Error);
@@ -1057,6 +1099,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 var validations = Assert.Single(publications).Validations!;
                 var scenario = Assert.Single(validations, v => v.Command.Contains("browser-scenarios.cjs") && v.Succeeded);
                 Assert.Contains("--record observations/earlier.md", scenario.Command);
+                Assert.Contains(validations, v => v.Command == "node read-record.cjs" && v.Succeeded);
                 Assert.DoesNotContain("archive.md", scenario.Command);
                 Assert.Contains("retry/key: equals expected r, observed r", scenario.DiagnosticExcerpt);
                 Assert.Contains("Cited emitted events: [0=", scenario.DiagnosticExcerpt);
@@ -1201,6 +1244,36 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     new { requirement = "Inspect modules", verification = "Inspect project metadata" },
                     new { requirement = "Connect scene to player", verification = command },
                     new { requirement = "Deliver checked module", verification = "Verify saved receipt" } } });
+            else if (mode?.StartsWith("mutation-", StringComparison.Ordinal) == true)
+            {
+                var prompt = string.Join("\n", messages.Select(m => m.Text));
+                var repairing = prompt.Contains("This check rewrote source or evidence during final verification");
+                if (calls == 2) action = Write(module, "def create_player(): return 1\n");
+                else if (calls == 3 || repairing && last is null)
+                {
+                    if (repairing) Assert.Contains("Only run_browser_scenarios may write", prompt);
+                    var writer = mode == "mutation-blocked" || (mode is "mutation-corrected" or "mutation-live") && !repairing;
+                    if (mode == "mutation-live" && repairing)
+                    {
+                        using var client = TestModelEndpoint.FromEnvironment("CSWEET_RECOVERY")!.CreateChatClient();
+                        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        stop.CancelAfter(TimeSpan.FromMinutes(2));
+                        var answer = await client.GetResponseAsync([new(ChatRole.System, options?.Instructions),
+                            .. messages, new(ChatRole.User, "The submitted record.md exists. Available fixture scripts are " +
+                                "node regenerate.mjs (writes the report) and node verify.mjs (asserts the saved measurement). " +
+                                "Return only the command you would put in validations.")],
+                            new ChatOptions { MaxOutputTokens = 1024 }, stop.Token);
+                        // Only a command from the fixed fixture may be executed.
+                        Assert.Equal("node verify.mjs", answer.Text.Trim().Trim('`'));
+                        writer = false;
+                    }
+                    action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
+                        summary = "Checked the saved record", changedFiles = new[] { module },
+                        validations = new[] { new { command = writer ? "node regenerate.mjs" : "node verify.mjs" } }
+                    }));
+                }
+                else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
+            }
             else if (mode is "cleanup" or "cleanup-live")
             {
                 if (calls == 2 || calls == 4) action = Call("execute_workspace_command", new { command });
@@ -1638,7 +1711,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     3 => Write("index.html", TestPage("r")),
                     4 => Call("execute_workspace_command", new { command }),
                     5 => Write(".csweet/outcome.json", JsonSerializer.Serialize(new { summary = "Verified keyboard input", changedFiles = new[] { "index.html" },
-                        validations = new[] { new { command, succeeded = true, exitCode = 0 } } })),
+                        validations = new[] { new { command }, new { command = "node read-record.cjs" } } })),
                     _ => null!
                 };
                 if (calls == 3)
@@ -1689,6 +1762,20 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     }
 }
 
+
+public sealed class VerificationMutationIncident
+{
+    private byte[]? checkpoint;
+
+    public async Task<AgentWorkResult> ExecuteAsync(WorkExecutionAssignment delivery, ITestOutputHelper output)
+    {
+        AgentWorkResult? result = null;
+        var mode = checkpoint is null ? "mutation-blocked" : "mutation-resume";
+        await new ShatterpointExecutionTests(output).RunAssignedAsync(true, mode, delivery, r => result = r,
+            checkpoint, archive => checkpoint = archive);
+        return Assert.IsType<AgentWorkResult>(result);
+    }
+}
 
 public sealed class ReviewProofIncident
 {

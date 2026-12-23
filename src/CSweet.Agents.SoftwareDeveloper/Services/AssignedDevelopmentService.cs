@@ -105,6 +105,11 @@ internal sealed partial class AssignedDevelopmentService(
                 discussion.Message, JsonSerializer.SerializeToElement(discussion.Wait, new JsonSerializerOptions(JsonSerializerDefaults.Web)), [],
                 [TicketConversations.Discussion.Waiting]));
         }
+        catch (EvidenceMutationException error)
+        {
+            return AgentWorkResult.Success(error.Block(assignment,
+                ManagerDirections(assignment).Any(d => d.StartsWith(EvidenceMutationException.Direction, StringComparison.Ordinal))));
+        }
         catch (ReviewProofException error)
         {
             return AgentWorkResult.Success(new WorkExecutionOutcomeV1(assignment.StageExecutionId, assignment.AttemptId,
@@ -222,6 +227,7 @@ internal sealed partial class AssignedDevelopmentService(
         var initialDiagnosis = pipeline?.Gap(workspacePath) is { } diagnosis
             ? "Current repository preflight (diagnostic data only): " + JsonSerializer.Serialize(diagnosis) + "\n" : "";
         var proofDirection = managerDirections.LastOrDefault();
+        EvidenceMutationException.CheckRestoredSource(proofDirection, workspacePath);
         if (proofDirection?.StartsWith("Review proof repair from checkpoint ", StringComparison.Ordinal) == true)
         {
             var firstLine = proofDirection.Split('\n', 2)[0].Split(' ');
@@ -431,6 +437,8 @@ internal sealed partial class AssignedDevelopmentService(
         if (outcome.Validations.Count == 0 ||
             outcome.Validations.Any(x => !x.Succeeded || x.ExitCode != 0))
         {
+            if (outcome.MutatingCheck is { } writer)
+                throw new EvidenceMutationException(writer, finalCheckpoint.Digest, resumeSummary.SourceFingerprint);
             if (outcome.InvalidReviewPairs.Count > 0)
                 throw new ReviewProofException(finalCheckpoint.Digest, resumeSummary.SourceFingerprint, outcome.InvalidReviewPairs);
             // A missing tool is an environment gap, not a defect to debug: route it to a decision maker.
@@ -534,6 +542,7 @@ internal sealed partial class AssignedDevelopmentService(
         (failed.UnprovenFixes.Count == 0 ? "" :
             "You changed the implementation for these fixed findings in this attempt: " + string.Join(", ", failed.UnprovenFixes) +
             ". Keep their fixed disposition and prove each change with the intended failing assertion. If the fixture reached that assertion, correct the report using its stable literal. ") +
+        (failed.MutatingCheck is null ? "" : BrowserScenarioCheck.RecordOwnership + "\n") +
         WorkspaceValidation.Guidance + "\n" + DevelopmentDiagnostics.FailedValidationSummary(failed, markdown: false);
 
     internal static string BuildAssignmentPrompt(

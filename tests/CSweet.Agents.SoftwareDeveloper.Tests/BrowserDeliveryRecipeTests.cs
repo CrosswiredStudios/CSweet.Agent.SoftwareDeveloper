@@ -53,7 +53,19 @@ public sealed class BrowserDeliveryRecipeTests
             catch (ArgumentException) { return; }
             using (surviving) await surviving.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
         }
-        finally { root.Delete(true); }
+        finally
+        {
+            // Windows can keep Chromium's profile handles open briefly after the process exits.
+            // Only retry sharing violations during fixture teardown, never the exit assertions.
+            for (var retry = 0; ; retry++)
+            {
+                try { root.Delete(true); break; }
+                catch (IOException e) when (OperatingSystem.IsWindows() && (e.HResult & 0xffff) == 32 && retry < 10)
+                {
+                    await Task.Delay(100);
+                }
+            }
+        }
     }
 
     internal const string AnimatedRecordPage = """

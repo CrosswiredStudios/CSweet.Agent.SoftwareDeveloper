@@ -13,6 +13,14 @@ namespace CSweet.Agents.SoftwareDeveloper;
 /// </summary>
 internal static class BrowserScenarioCheck
 {
+    internal const string RecordOwnership =
+        "For browser scenarios, supply events and checks via window.csweetScenarios.run(). The SDK evaluates them. " +
+        "Only run_browser_scenarios may write csweet:observed blocks. Pass each record with exactly one build target. " +
+        "Never reproduce the runner, its renderer or its verdict in a project script. Keep site and fixture records separate. " +
+        "For inherited competing writers, retain required project APIs and fixtures, retire duplicate capture code, and derive " +
+        "any required extra view from the SDK capture. Verify agreement read-only, including a deliberately mismatched control. " +
+        "Keep interpretation outside generated blocks without copying measurements.";
+
     internal static bool Required(WorkItem item) => WorkItemVerifications.BrowserInteraction(item.Planning) is not null;
 
     internal static string AssignmentNote(WorkItem item)

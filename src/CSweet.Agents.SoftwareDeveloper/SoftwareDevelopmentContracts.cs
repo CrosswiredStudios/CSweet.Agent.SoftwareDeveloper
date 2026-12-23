@@ -31,6 +31,8 @@ public sealed record SoftwareDevelopmentOutcome(
     IReadOnlyList<FindingResolution>? FindingResolutions = null)
 {
     internal List<ReviewCommandPair> InvalidReviewPairs { get; init; } = [];
+    // Only the verifier can produce this signal. Never infer it from a tool's text or model JSON.
+    internal string? MutatingCheck { get; init; }
     internal IReadOnlyList<string> UnprovenFixes { get; init; } = [];
     public string? BrowserBuildDirectory { get; init; }
     public string[]? BrowserObservationRecords { get; init; }

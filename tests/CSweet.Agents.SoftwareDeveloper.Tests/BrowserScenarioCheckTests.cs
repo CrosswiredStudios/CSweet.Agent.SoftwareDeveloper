@@ -42,6 +42,12 @@ public sealed class BrowserScenarioCheckTests
             var progress = new WorkspaceProgress(Guid.NewGuid(), (_, _) => Task.CompletedTask, NullLogger.Instance, workspacePath: root);
             var saves = 0;
             var scenarios = new BrowserScenarioCheck.Session(root, progress, shell, _ => { saves++; return Task.CompletedTask; });
+            var smoke = new BrowserSmokeCheck.Session(root, progress, shell, _ => Task.CompletedTask);
+            var conflict = await new BrowserSubmission(root, progress.Validations, shell, smoke, scenarios, false, true, [])
+                .VerifyAsync(new("Two writers", [], [new("node .csweet/browser-scenarios.cjs fixture --record notes/observation.md", true, 0)])
+                    { BrowserBuildDirectory = "site", BrowserObservationRecords = ["notes/observation.md"] }, default);
+            Assert.Contains("exactly one browser output", Assert.Single(conflict.Validations).DiagnosticExcerpt);
+            Assert.Equal(0, executor.Runs);
             var report = new SoftwareDevelopmentOutcome("Harness done", ["app.js"], [new("npm test", true, 0),
                 new("run_browser_scenarios buildDirectory=dist", true, 0)]);
 

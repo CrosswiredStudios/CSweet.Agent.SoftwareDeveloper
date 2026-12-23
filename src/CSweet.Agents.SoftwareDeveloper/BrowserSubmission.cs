@@ -19,7 +19,9 @@ internal sealed class BrowserSubmission(string root, WorkspaceValidation validat
             WorkspaceValidation.SourceFingerprint(root) == repair.Source &&
             !validation.Summary(root).Validations.Any(v => v.Command == repair.Command && v.Succeeded && v.ExitCode == 0))
             return candidate with { Validations = [new(repair.Command, false, -1, repair.Guidance)] };
-        if (!requireSmoke && !requireScenarios)
+        var recordRequested = candidate.BrowserObservationRecords is { Length: > 0 } ||
+            candidate.Validations.Any(v => WorkItemVerifications.IsBrowserScenariosReceipt(v.Command.Trim(), true, 0));
+        if (!requireSmoke && !requireScenarios && !recordRequested)
         {
             var checkedProject = await validation.VerifyAsync(candidate, shell, root, token);
             return scenarios.BindEvidence(smoke.BindEvidence(checkedProject, false), false);
@@ -33,7 +35,7 @@ internal sealed class BrowserSubmission(string root, WorkspaceValidation validat
             var args = command.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (WorkspaceValidation.IsStandalone(command) && WorkItemVerifications.IsBrowserSmokeReceipt(command, true, 0, new("browser-smoke")))
                 smokeTargets[args[2]] = smokeTargets.GetValueOrDefault(args[2]) || args.Contains("--canvas");
-            else if (WorkItemVerifications.IsBrowserScenariosReceipt(command, true, 0))
+            else if (WorkspaceValidation.IsStandalone(command) && WorkItemVerifications.IsBrowserScenariosReceipt(command, true, 0))
                 AddInteraction(args[2], WorkItemVerifications.ScenarioRecords(command));
             else if (command.Split([' ', '\t', '('], 2)[0] is not ("check_browser_build" or "run_browser_scenarios"))
                 projectChecks.Add(check with { Command = command });
@@ -53,15 +55,18 @@ internal sealed class BrowserSubmission(string root, WorkspaceValidation validat
         }
         // A successful dependency restore invalidates earlier build and browser evidence even
         // when the source bytes match. Execute each submitted command once per final candidate.
-        var ordered = projectChecks.OrderBy(check => IsRestore(check.Command) ? 0 : IsBuild(check.Command) ? 1 : 2).ToArray();
+        var capture = requireScenarios || recordRequested;
+        var preparation = projectChecks.Where(check => !capture || IsRestore(check.Command) || IsBuild(check.Command))
+            .OrderBy(check => IsRestore(check.Command) ? 0 : IsBuild(check.Command) ? 1 : 2).ToArray();
+        var assertions = projectChecks.Where(check => capture && !IsRestore(check.Command) && !IsBuild(check.Command)).ToArray();
         for (var pass = 0; ; pass++)
         {
-            var source = requireScenarios || interactions.Count > 0 ? WorkspaceValidation.SourceFingerprint(root) : null;
-            var verified = await validation.VerifyAsync(candidate with { Validations = ordered }, shell, root, token, PrepareCommand);
+            var source = capture ? WorkspaceValidation.SourceFingerprint(root) : null;
+            var verified = await validation.VerifyAsync(candidate with { Validations = preparation }, shell, root, token, PrepareCommand);
             if (verified.Validations.Any(check => !check.Succeeded)) return verified;
             var evidence = verified.Validations.ToList();
 
-            var directory = candidate.BrowserBuildDirectory ?? (requireScenarios ? scenarios.BuildDirectory : null) ?? smoke.BuildDirectory
+            var directory = candidate.BrowserBuildDirectory ?? (capture ? scenarios.BuildDirectory : null) ?? smoke.BuildDirectory
                 ?? interactions.Keys.FirstOrDefault() ?? smokeTargets.Keys.FirstOrDefault() ?? DiscoverOutput(root);
             if (directory is null) return Failure("browserBuildDirectory",
                 "Identify the static output directory in browserBuildDirectory. A single dist, build or out containing index.html can be detected automatically.");
@@ -70,17 +75,10 @@ internal sealed class BrowserSubmission(string root, WorkspaceValidation validat
             {
                 // Validate the path even for scenario-only tickets.
                 BrowserSmokeCheck.Command(directory, false);
-                if (requireScenarios) AddInteraction(directory, candidate.BrowserObservationRecords ?? scenarios.ObservationRecords ?? []);
+                if (requireScenarios || candidate.BrowserObservationRecords is { Length: > 0 })
+                    AddInteraction(directory, candidate.BrowserObservationRecords ?? scenarios.ObservationRecords ?? []);
                 if (requireSmoke) smokeTargets.TryAdd(directory, false);
-                if (interactions.Count != 0)
-                {
-                    foreach (var record in BrowserScenarios.ActiveRecords(root))
-                    {
-                        if (interactions.Count == 1) interactions.Single().Value.Add(record.Path);
-                        else if (interactions.Values.Count(paths => paths.Contains(record.Path)) != 1)
-                            return Failure("browser submission", $"Bind {record.Path} to exactly one browser output.");
-                    }
-                }
+                BindActiveRecords(interactions);
                 foreach (var (target, records) in interactions)
                 {
                     var scenario = await scenarios.VerifySubmissionAsync(target, records.Order(StringComparer.Ordinal).ToArray(), token);
@@ -92,6 +90,15 @@ internal sealed class BrowserSubmission(string root, WorkspaceValidation validat
                 {
                     if (pass == 0) continue;
                     return Failure("run_browser_scenarios", "The observation records changed again on the second verification of the candidate.");
+                }
+                // Project assertions consume the SDK's stable output. Never count the generation
+                // command as a project test, silently discard it, or accept an earlier receipt.
+                if (assertions.Length > 0)
+                {
+                    var checks = await validation.VerifyAsync(candidate with { Validations = assertions }, shell, root, token, PrepareCommand);
+                    if (checks.Validations.Any(check => !check.Succeeded)) return checks;
+                    // Preserve the published receipt order even though generation precedes assertions.
+                    evidence.InsertRange(preparation.Length, checks.Validations);
                 }
                 foreach (var (target, canvas) in smokeTargets)
                 {
@@ -112,8 +119,27 @@ internal sealed class BrowserSubmission(string root, WorkspaceValidation validat
 
         void AddInteraction(string directory, IEnumerable<string> records)
         {
-            if (!interactions.TryGetValue(directory, out var paths)) interactions.Add(directory, paths = new(StringComparer.Ordinal));
-            paths.UnionWith(records);
+            if (!interactions.TryGetValue(directory, out var paths)) interactions.Add(directory, paths = new(PathComparer));
+            paths.UnionWith(records.Select(path => path.Replace('\\', '/')));
+        }
+    }
+
+    private static StringComparer PathComparer => OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    private void BindActiveRecords(Dictionary<string, HashSet<string>> targets)
+    {
+        if (targets.Count == 0) return;
+        // Validate declared paths too. New records may not yet appear in ActiveRecords.
+        var owners = new HashSet<string>(PathComparer);
+        foreach (var path in targets.Values.SelectMany(paths => paths))
+            if (!owners.Add(Path.GetFullPath(path, root)))
+                throw new ArgumentException($"Bind {path} to exactly one browser output.");
+        foreach (var record in BrowserScenarios.ActiveRecords(root))
+        {
+            if (owners.Contains(Path.GetFullPath(record.Path, root))) continue;
+            if (targets.Count != 1)
+                throw new ArgumentException($"Bind {record.Path} to exactly one browser output.");
+            targets.Single().Value.Add(record.Path);
         }
     }
 
