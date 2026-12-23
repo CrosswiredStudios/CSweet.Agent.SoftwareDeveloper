@@ -27,7 +27,7 @@ internal sealed class BrowserSubmission(string root, WorkspaceValidation validat
             return scenarios.BindEvidence(smoke.BindEvidence(checkedProject, false), false);
         }
         var smokeTargets = new Dictionary<string, bool>(StringComparer.Ordinal);
-        var interactions = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var interactions = new Dictionary<string, HashSet<string>>(BrowserRecordBindings.Paths);
         var projectChecks = new List<SoftwareDevelopmentValidation>();
         foreach (var check in candidate.Validations.DistinctBy(check => check.Command.Trim(), StringComparer.Ordinal))
         {
@@ -75,18 +75,18 @@ internal sealed class BrowserSubmission(string root, WorkspaceValidation validat
             {
                 // Validate the path even for scenario-only tickets.
                 BrowserSmokeCheck.Command(directory, false);
-                if (requireScenarios || candidate.BrowserObservationRecords is { Length: > 0 })
-                    AddInteraction(directory, candidate.BrowserObservationRecords ?? scenarios.ObservationRecords ?? []);
+                var primary = requireScenarios || candidate.BrowserObservationRecords is { Length: > 0 } ? directory : null;
                 if (requireSmoke) smokeTargets.TryAdd(directory, false);
-                BindActiveRecords(interactions);
-                foreach (var (target, records) in interactions)
+                var resolved = scenarios.Bindings.Resolve(interactions, primary, candidate.BrowserObservationRecords ??
+                    (directory == scenarios.BuildDirectory ? scenarios.ObservationRecords : null));
+                foreach (var (target, records) in resolved)
                 {
                     var scenario = await scenarios.VerifySubmissionAsync(target, records.Order(StringComparer.Ordinal).ToArray(), token);
                     evidence.Add(scenario);
                     if (!scenario.Succeeded) return candidate with { Validations = evidence };
                 }
                 // A scenario may regenerate a committed observation record. Verify the resulting candidate once.
-                if (interactions.Count > 0 && source != WorkspaceValidation.SourceFingerprint(root))
+                if (resolved.Count > 0 && source != WorkspaceValidation.SourceFingerprint(root))
                 {
                     if (pass == 0) continue;
                     return Failure("run_browser_scenarios", "The observation records changed again on the second verification of the candidate.");
@@ -119,27 +119,8 @@ internal sealed class BrowserSubmission(string root, WorkspaceValidation validat
 
         void AddInteraction(string directory, IEnumerable<string> records)
         {
-            if (!interactions.TryGetValue(directory, out var paths)) interactions.Add(directory, paths = new(PathComparer));
+            if (!interactions.TryGetValue(directory, out var paths)) interactions.Add(directory, paths = new(BrowserRecordBindings.Paths));
             paths.UnionWith(records.Select(path => path.Replace('\\', '/')));
-        }
-    }
-
-    private static StringComparer PathComparer => OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-
-    private void BindActiveRecords(Dictionary<string, HashSet<string>> targets)
-    {
-        if (targets.Count == 0) return;
-        // Validate declared paths too. New records may not yet appear in ActiveRecords.
-        var owners = new HashSet<string>(PathComparer);
-        foreach (var path in targets.Values.SelectMany(paths => paths))
-            if (!owners.Add(Path.GetFullPath(path, root)))
-                throw new ArgumentException($"Bind {path} to exactly one browser output.");
-        foreach (var record in BrowserScenarios.ActiveRecords(root))
-        {
-            if (owners.Contains(Path.GetFullPath(record.Path, root))) continue;
-            if (targets.Count != 1)
-                throw new ArgumentException($"Bind {record.Path} to exactly one browser output.");
-            targets.Single().Value.Add(record.Path);
         }
     }
 

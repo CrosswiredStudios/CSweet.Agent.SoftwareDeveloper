@@ -49,6 +49,7 @@ internal static class BrowserScenarioCheck
         Func<CancellationToken, Task> checkpoint, BrowserSmokeCheck.Session? requiredSmoke = null, DevelopmentWorkflow? workflow = null)
     {
         private string? successfulSource;
+        internal BrowserRecordBindings Bindings { get; } = new(root);
         private long successfulInputs;
         private string? successfulCommand;
         internal string? BuildDirectory { get; private set; }
@@ -78,8 +79,12 @@ internal static class BrowserScenarioCheck
             attempted = true;
             successfulSource = null;
             var command = BrowserScenarios.Command(buildDirectory, observationRecords);
-            BuildDirectory = buildDirectory;
-            if (!diagnosticOnly) ObservationRecords = observationRecords;
+            Bindings.CheckWrite(buildDirectory, observationRecords ?? []);
+            if (!submission)
+            {
+                BuildDirectory = buildDirectory;
+                ObservationRecords = diagnosticOnly ? null : observationRecords;
+            }
             await PrepareAsync(root, token); // Restore the trusted runner if project content changed it.
             var result = await progress.RunShellCoreAsync(shell, command, token);
             var output = result.Output;
@@ -112,12 +117,30 @@ internal static class BrowserScenarioCheck
             await RunAsync(directory, records, token, diagnosticOnly: false, submission: true);
             return lastResult!;
         }
+
+        internal async Task<string> RecoverRecordsAsync(CancellationToken token)
+        {
+            // Repair the checkpoint before the first project assertion or model turn.
+            // These runs never substitute for final verification of the submitted source.
+            var targets = Bindings.RecoveryTargets().ToArray();
+            if (targets.Length < 2)
+                throw new OperationalDevelopmentException("The assigned base has no distinct published browser targets for these records. Reconcile their ownership before retrying.");
+            var results = new List<string>();
+            foreach (var group in targets)
+            {
+                var run = await VerifySubmissionAsync(group.Key, group.Order(StringComparer.Ordinal).ToArray(), token);
+                results.Add($"{run.Command} exited {run.ExitCode}");
+            }
+            return "Browser records refreshed from the assigned base mapping. Preserve these separate targets and verify the current candidate. " +
+                string.Join("\n", results);
+        }
+
         internal AIFunction Tool() => AIFunctionFactory.Create(
             (string buildDirectory, string[]? observationRecords, CancellationToken token) => RunAsync(buildDirectory, observationRecords, token, false), "run_browser_scenarios",
             "Run the shared browser scenario runner on the built static output in real prepared Chromium: it opens the build with " +
             "?csweet-scenarios, calls window.csweetScenarios.run(), and judges every check from its expected and observed values " +
-            "(a check whose observation cites no emitted event fails). Pass every observation record (workspace-relative .md) this " +
-            "ticket delivers in observationRecords; the run regenerates their measured section. Returns the failed checks; fix the " +
+            "(a check whose observation cites no emitted event fails). Pass the observation records (workspace-relative .md) " +
+            "for this build only in observationRecords. Use separate calls for different build directories. Returns the failed checks; fix the " +
             "game or a wrong expectation and run again after your last source edit. QA repeats the same run on the same build.");
 
         private static string ReadObservations(string root, bool succeeded)

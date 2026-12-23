@@ -319,6 +319,10 @@ internal sealed partial class AssignedDevelopmentService(
         var scenarios = new BrowserScenarioCheck.Session(workspacePath, progress, shell,
             token => context.Platform.Git.UploadCheckpointAsync(workspace, assignmentRevision, token,
                 resumeSummary: progress.Validations.Summary(workspacePath)), BrowserSmokeCheck.Required(item) ? browser : null, workflow);
+        scenarios.Bindings.Remember(PublishedCandidate(priorOutcomes, workspace.BaseCommitSha),
+            workspace.RepositoryId, workspace.BaseCommitSha);
+        if (proofDirection?.StartsWith(BrowserRecordBindings.RepairDirection, StringComparison.Ordinal) == true)
+            technicalGuidance.Add(await scenarios.RecoverRecordsAsync(cancellationToken));
         harnessOptions.ChatOptions.Tools.Add(scenarios.Tool());
         if (BrowserScenarioCheck.Required(item)) workflow.FirstBrowserCheck = scenarios.TryFirstBuildAsync;
         var needsVerifierChallenge = await ScenarioVerifierPreReview.AppliesAsync(item, workspacePath, cancellationToken);
