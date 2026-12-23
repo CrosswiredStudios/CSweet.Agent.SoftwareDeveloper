@@ -10,6 +10,39 @@ namespace CSweet.Agents.SoftwareDeveloper.Tests;
 /// </summary>
 public sealed class BrowserScenarioCheckTests
 {
+    [Fact]
+    public void Feature_declarations_extend_one_capture_without_rewriting_it_or_ignoring_missing_events()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var declarations = Directory.CreateDirectory(Path.Combine(root, "tests", "browser-scenarios")).FullName;
+            var json = System.Text.Json.JsonSerializer.Serialize(new {
+                contract = 1, build = new string('a',64), passed = true, valid = true, problems = Array.Empty<string>(),
+                scenarios = new[] { "physics", "controls" }.Select(id => new { id, passed = true,
+                    checks = new[] { new { name = "expected", passed = true } }, events = new[] { new { type = "ready" } } })
+            });
+            var capture = "<!-- csweet:observed:begin -->\n```json\n" + json + "\n```\n<!-- csweet:observed:end -->";
+            var record = Path.Combine(root, "observations.md");
+            File.WriteAllText(record, capture);
+            void Declare(string name, string id, string type = "ready") =>
+                File.WriteAllText(Path.Combine(declarations, name + ".json"), System.Text.Json.JsonSerializer.Serialize(
+                    new { build = "site", id, record = "observations.md", checks = new[] { "expected" }, events = new[] { type } }));
+            Declare("one", "physics");
+            Assert.Single(BrowserFeatureIndex.Read(root).Verify(root, "site", ["observations.md"]));
+            Declare("two", "controls");
+            Assert.Equal(2, BrowserFeatureIndex.Read(root).Verify(root, "site", ["observations.md"]).Count);
+            Declare("two", "controls", "missing");
+            Assert.Throws<ArgumentException>(() => BrowserFeatureIndex.Read(root).Verify(root, "site", ["observations.md"]));
+            Declare("two", "physics");
+            Assert.Throws<ArgumentException>(() => BrowserFeatureIndex.Read(root));
+            Assert.Equal(capture, File.ReadAllText(record));
+            Assert.Null(IntegrationRepair.GeneratedSides("<<<<<<< story\nprose\n=======\nnotes\n>>>>>>> task\n" + capture));
+            Assert.Null(IntegrationRepair.GeneratedSides(capture.Replace(json, "<<<<<<< story\ninvalid\n=======\n" + json + "\n>>>>>>> task")));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     private static WorkItem Ticket(IReadOnlyList<WorkItemVerificationRequirement>? verifications) =>
         System.Text.Json.JsonSerializer.Deserialize<WorkItem>("{}")! with
         {

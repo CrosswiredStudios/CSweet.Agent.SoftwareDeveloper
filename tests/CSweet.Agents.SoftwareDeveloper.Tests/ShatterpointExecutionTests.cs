@@ -337,7 +337,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             [module] = python ? "# initial module" : "// initial module"
         };
         if (unchanged) fixture[module] = "def create_player(): return 1\n";
-        var targetRecovery = mode is "target-recovery" or "target-live";
+        var targetRecovery = mode is "target-recovery" or "target-live" or "target-conflict" or "target-conflict-live";
         if (targetRecovery)
         {
             command = "node verify-outputs.cjs";
@@ -353,6 +353,19 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 ```
                 <!-- csweet:observed:end -->
                 """;
+            if (mode is "target-conflict" or "target-conflict-live")
+            {
+                foreach (var (path, directory) in new[] { ("alpha.md", "sample"), ("beta.md", "web") })
+                {
+                    var original = fixture[path].Replace("web --record alpha.md --record beta.md", directory + " --record " + path);
+                    var json = original.Split('\n').Single(l => l.StartsWith("{"));
+                    fixture[path] = original.Replace(json, "<<<<<<< upstream\n" + json + "\n=======\n" +
+                        json.Replace("site-key", "other-key") + "\n>>>>>>> candidate");
+                }
+                fixture["tests/browser-scenarios/sample.json"] = """
+                    {"build":"sample","record":"alpha.md","id":"sample-key","checks":["key"],"events":["retry-key"]}
+                    """;
+            }
             fixture["verify-outputs.cjs"] = """
                 const fs = require('node:fs');
                 for (const [file, name, target] of [['alpha.md','sample-key','sample'],['beta.md','site-key','web']]) {
@@ -1306,12 +1319,15 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     new { requirement = "Inspect modules", verification = "Inspect project metadata" },
                     new { requirement = "Connect scene to player", verification = command },
                     new { requirement = "Deliver checked module", verification = "Verify saved receipt" } } });
-            else if (mode is "target-recovery" or "target-live")
+            else if (mode is "target-recovery" or "target-live" or "target-conflict" or "target-conflict-live")
             {
                 if (calls == 2)
                 {
-                    Assert.Contains("Browser records refreshed from the assigned base mapping", string.Join("\n", messages.Select(m => m.Text)));
-                    if (mode == "target-live")
+                    var context = string.Join("\n", messages.Select(m => m.Text));
+                    var integration = mode is "target-conflict" or "target-conflict-live";
+                    Assert.Contains(integration ? "SDK integration refresh" : "Browser records refreshed from the assigned base mapping", context);
+                    if (integration) Assert.Contains("Resume the private integration workspace", context);
+                    if (mode is "target-live" or "target-conflict-live")
                     {
                         using var client = TestModelEndpoint.FromEnvironment("CSWEET_RECOVERY")!.CreateChatClient();
                         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1860,9 +1876,9 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
 
 public static class BrowserTargetIncident
 {
-    public static WorkExecutionOutcomeV1 Published(Guid stage, Guid repository)
+    public static WorkExecutionOutcomeV1 Published(Guid stage, Guid repository, char tip = 'a')
     {
-        var commit = new string('a', 40);
+        var commit = new string(tip, 40);
         return new(stage, Guid.NewGuid(), WorkExecutionDispositions.Completed, "code-published", "Two entry points",
             JsonSerializer.SerializeToElement(new DevelopmentStageOutput(repository, "InternalGit", "BranchOnly",
                 "work/fixture", commit, null, "Published", ["alpha.md", "beta.md"],
@@ -1880,7 +1896,13 @@ public static class BrowserTargetIncident
         {
             Environment.SetEnvironmentVariable("CHROMIUM_PATH", chrome);
             AgentWorkResult? result = null;
-            await new ShatterpointExecutionTests(output).RunAssignedAsync(true, live ? "target-live" : "target-recovery",
+            var conflict = delivery?.PriorOutcomes?.Any(o => o.OutcomeCode == "integration_conflicts") == true;
+            var mode = (conflict, live) switch
+            {
+                (true, true) => "target-conflict-live", (true, false) => "target-conflict",
+                (false, true) => "target-live", _ => "target-recovery"
+            };
+            await new ShatterpointExecutionTests(output).RunAssignedAsync(true, mode,
                 delivery, r => result = r);
             return Assert.IsType<AgentWorkResult>(result);
         }

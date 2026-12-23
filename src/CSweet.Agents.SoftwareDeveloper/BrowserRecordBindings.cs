@@ -106,6 +106,11 @@ internal sealed class BrowserRecordBindings(string root)
         if (text[..start].Split('\n').Any(line => line.Trim() == BrowserScenarios.Historical))
             throw new ArgumentException($"Archived observation {path} cannot be refreshed.");
         if (owner is not null) return owner;
+        return HeaderTarget(text, start, path);
+    }
+
+    private string? HeaderTarget(string text, int start, string path)
+    {
         // Only the SDK header inside this file's generated block can supply a hint.
         // Never execute Markdown or inherit other paths listed in the same command.
         var header = text[(start + BrowserScenarios.RecordBegin.Length)..].TrimStart().Split('\n', 2)[0];
@@ -115,6 +120,26 @@ internal sealed class BrowserRecordBindings(string root)
         var command = parts[1].Split('`', 2)[0];
         if (!WorkItemVerifications.ScenarioRecords(command).Any(p => Paths.Equals(Relative(p), path))) throw Conflict(path);
         return Target(command);
+    }
+
+    // A conflicted capture cannot pass the normal SDK inventory. Only refresh if BOTH
+    // projections are readable SDK blocks for this exact path and agree on the target.
+    internal IEnumerable<IGrouping<string, string>> GeneratedConflicts(IntegrationRepair repair)
+    {
+        var pending = new Dictionary<string, string>(Paths);
+        foreach (var path in repair.Remaining(root, includeGenerated: true))
+        {
+            if (!path.EndsWith(".md", StringComparison.OrdinalIgnoreCase)) continue;
+            var text = File.ReadAllText(Path.Combine(root, Relative(path)));
+            if (IntegrationRepair.GeneratedSides(text) is not { } sides) continue;
+            var start = text.IndexOf(BrowserScenarios.RecordBegin, StringComparison.Ordinal);
+            var target = HeaderTarget(sides.Left, start, path);
+            if (target is null || !Paths.Equals(target, HeaderTarget(sides.Right, start, path))) continue;
+            if (published.TryGetValue(path, out var bound) && !Paths.Equals(bound, target)) continue;
+            BrowserScenarios.Command(target, [path]);
+            pending[path] = target;
+        }
+        return pending.Keys.GroupBy(path => pending[path], Paths);
     }
 
     private void Claim(Dictionary<string, string> owners, string record, string target)

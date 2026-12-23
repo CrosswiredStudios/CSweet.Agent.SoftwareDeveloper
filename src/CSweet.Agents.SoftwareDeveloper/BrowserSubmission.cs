@@ -7,7 +7,7 @@ namespace CSweet.Agents.SoftwareDeveloper;
 /// <summary>Run the submitted browser candidate's checks in dependency order before publication.</summary>
 internal sealed class BrowserSubmission(string root, WorkspaceValidation validation, BoundedWorkspaceShell shell,
     BrowserSmokeCheck.Session smoke, BrowserScenarioCheck.Session scenarios, bool requireSmoke, bool requireScenarios,
-    IReadOnlyList<string> requiredPackageChecks, WorkspaceTimeoutRepair? timeoutRepair = null)
+    IReadOnlyList<string> requiredPackageChecks, WorkspaceTimeoutRepair? timeoutRepair = null, IntegrationRepair? integration = null)
 {
     internal async Task<SoftwareDevelopmentOutcome> VerifyAsync(SoftwareDevelopmentOutcome candidate, CancellationToken token)
     {
@@ -77,11 +77,21 @@ internal sealed class BrowserSubmission(string root, WorkspaceValidation validat
                 BrowserSmokeCheck.Command(directory, false);
                 var primary = requireScenarios || candidate.BrowserObservationRecords is { Length: > 0 } ? directory : null;
                 if (requireSmoke) smokeTargets.TryAdd(directory, false);
+                var features = capture ? BrowserFeatureIndex.Read(root) : new BrowserFeatureIndex();
+                features.Register(AddInteraction);
+                if (integration != null && capture && pass == 0)
+                    await scenarios.RefreshConflictsAsync(integration, token);
                 var resolved = scenarios.Bindings.Resolve(interactions, primary, candidate.BrowserObservationRecords ??
                     (directory == scenarios.BuildDirectory ? scenarios.ObservationRecords : null));
                 foreach (var (target, records) in resolved)
                 {
                     var scenario = await scenarios.VerifySubmissionAsync(target, records.Order(StringComparer.Ordinal).ToArray(), token);
+                    if (scenario.Succeeded)
+                    {
+                        var verifiedFeatures = features.Verify(root, target, records);
+                        if (verifiedFeatures.Count > 0)
+                            scenario = scenario with { DiagnosticExcerpt = string.Join(", ", verifiedFeatures.Take(12)) + "\n" + scenario.DiagnosticExcerpt };
+                    }
                     evidence.Add(scenario);
                     if (!scenario.Succeeded) return candidate with { Validations = evidence };
                 }

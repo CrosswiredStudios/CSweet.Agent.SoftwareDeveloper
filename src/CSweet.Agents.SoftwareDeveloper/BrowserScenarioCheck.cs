@@ -19,7 +19,7 @@ internal static class BrowserScenarioCheck
         "Never reproduce the runner, its renderer or its verdict in a project script. Keep site and fixture records separate. " +
         "For inherited competing writers, retain required project APIs and fixtures, retire duplicate capture code, and derive " +
         "any required extra view from the SDK capture. Verify agreement read-only, including a deliberately mismatched control. " +
-        "Keep interpretation outside generated blocks without copying measurements.";
+        "Keep interpretation outside generated blocks without copying measurements.\n" + BrowserFeatureIndex.Guidance;
 
     internal static bool Required(WorkItem item) => WorkItemVerifications.BrowserInteraction(item.Planning) is not null;
 
@@ -116,6 +116,23 @@ internal static class BrowserScenarioCheck
         {
             await RunAsync(directory, records, token, diagnosticOnly: false, submission: true);
             return lastResult!;
+        }
+
+        internal async Task<string?> RefreshConflictsAsync(IntegrationRepair repair, CancellationToken token)
+        {
+            var results = new List<string>();
+            try
+            {
+                foreach (var group in Bindings.GeneratedConflicts(repair))
+                {
+                    if (!File.Exists(Path.Combine(root, group.Key, "index.html"))) continue;
+                    var run = await VerifySubmissionAsync(group.Key, group.Order(StringComparer.Ordinal).ToArray(), token);
+                    results.Add($"{run.Command} exited {run.ExitCode}");
+                }
+            }
+            catch (ArgumentException ex) { return "Confirm browser record ownership before proceeding. " + ex.Message; }
+            return results.Count == 0 ? null : "SDK integration refresh. Verify the combined build before submission. " +
+                string.Join("\n", results);
         }
 
         internal async Task<string> RecoverRecordsAsync(CancellationToken token)
