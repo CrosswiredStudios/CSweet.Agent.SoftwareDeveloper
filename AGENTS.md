@@ -13,7 +13,7 @@ This repository contains one standalone C-Sweet protocol-v2 agent. Its purpose i
   Preserve per-record target ownership across restart and submission. A default build
   directory alone cannot override the assigned base publication's scenario receipts.
 
-- Keep `com.csweet.software-developer` and version `2.13.0` synchronized between agent code,
+- Keep `com.csweet.software-developer` and version `2.14.0` synchronized between agent code,
   `csweet-plugin.json`, tests, and releases.
 - The root manifest is the reviewed authority request. Keep `provides`, `requires`, events,
   configuration, credentials, web access, and UI contributions synchronized with implementation
