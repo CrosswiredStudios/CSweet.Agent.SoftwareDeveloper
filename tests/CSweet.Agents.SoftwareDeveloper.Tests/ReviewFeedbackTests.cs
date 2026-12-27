@@ -35,7 +35,8 @@ public sealed class ReviewFeedbackTests
             Development = new(Guid.NewGuid(), "node", ["A valid entry passes. A present empty entry must fail validation."], []) };
         ReviewFeedback[] reviews = rework ? [new(Guid.NewGuid(), Guid.NewGuid(), "rejected", Sha,
             "A present empty entry passed validation.", ["The validator skipped an empty entry."])] : [];
-        var prompt = AssignedDevelopmentService.BuildAssignmentPrompt(Guid.NewGuid(), item, 1, reviewFeedback: reviews);
+        var prompt = rework ? AssignedDevelopmentService.BuildReviewReportPrompt(item, reviews)
+            : AssignedDevelopmentService.BuildAssignmentPrompt(Guid.NewGuid(), item, 1, reviewFeedback: reviews);
         var root = Directory.CreateTempSubdirectory("review-proof-live-");
         try
         {
@@ -124,6 +125,53 @@ public sealed class ReviewFeedbackTests
     }
 
     [Fact]
+    public async Task An_interrupted_report_can_retain_an_identical_control_but_never_redirect_it()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(root.FullName, ".csweet"));
+            async Task<SoftwareDevelopmentOutcome> Read(string legacy)
+            {
+                var report = new { summary = "Verified", changedFiles = new[] { "rule.txt" },
+                    validations = new[] { new { command = "npm test" } },
+                    findingResolutions = new[] { new { findingId = "R1.2", resolution = "fixed", evidence = "Check",
+                        regressionCommand = "npm test", fixtureArguments = new[] { "--broken" }, negativeControlCommand = legacy,
+                        failureDiagnostic = "empty entry accepted" } } };
+                await File.WriteAllTextAsync(Path.Combine(root.FullName, ".csweet", "outcome.json"), JsonSerializer.Serialize(report));
+                return await ImplementationOutcomeReader.ReadAsync(root.FullName, default);
+            }
+            const string expected = "npm test -- --broken";
+            Assert.Equal(expected, Assert.Single((await Read(expected)).FindingResolutions!).NegativeControlCommand);
+            await Assert.ThrowsAsync<ImplementationOutcomeException>(() => Read("npm run test:broken-tooling"));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData("--broken;echo")]
+    [InlineData("||")]
+    [InlineData("$(other)")]
+    [InlineData("")]
+    [InlineData("--broken\nother")]
+    public async Task Fixture_arguments_cannot_change_shell_structure(string argument)
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(root.FullName, ".csweet"));
+            var report = new { summary = "Verify", changedFiles = new[] { "rule.txt" },
+                validations = new[] { new { command = "node check.cjs" } },
+                findingResolutions = new[] { new { findingId = "R1.1", resolution = "fixed", evidence = "Check",
+                    regressionCommand = "node check.cjs", fixtureArguments = new[] { argument }, failureDiagnostic = "empty entry accepted" } } };
+            await File.WriteAllTextAsync(Path.Combine(root.FullName, ".csweet", "outcome.json"), JsonSerializer.Serialize(report));
+            var error = await Assert.ThrowsAsync<ImplementationOutcomeException>(() => ImplementationOutcomeReader.ReadAsync(root.FullName, default));
+            Assert.Contains("fixtureArguments", error.Message);
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
     public async Task A_broken_fixture_submitted_as_a_green_validation_returns_the_exact_correction()
     {
         var root = Directory.CreateTempSubdirectory();
@@ -162,7 +210,7 @@ public sealed class ReviewFeedbackTests
             var earlier = ReviewHistoryFixture.Verdict('a', ["obsolete-receipt-format"], []);
             var current = ReviewHistoryFixture.Verdict('b', ["missing-receipt-total"], ["obsolete-receipt-format"]);
             var reviews = AssignedDevelopmentService.ReadReviewFeedback(Assignment(earlier, current));
-            var prompt = AssignedDevelopmentService.BuildAssignmentPrompt(Guid.NewGuid(), item, 1, reviewFeedback: reviews);
+            var prompt = AssignedDevelopmentService.BuildReviewReportPrompt(item, reviews);
             Assert.DoesNotContain("obsolete-receipt-format", prompt);
             var stale = new FindingResolution("R2.1", "fixed", "Verify the missing-total check.") {
                 RegressionCommand = command, NegativeControlCommand = control, FailureDiagnostic = marker + " for run 999999999"

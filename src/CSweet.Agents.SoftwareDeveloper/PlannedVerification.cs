@@ -86,6 +86,27 @@ internal static partial class PlannedVerification
         catch (JsonException) { return null; }
     }
 
+    // When a submission introduces a lock or answers review with a locked npm project,
+    // verify the dependency graph before any dependent check. An npm test pass alone
+    // says nothing about whether the committed lock can restore a clean installation.
+    internal static async Task<SoftwareDevelopmentOutcome> IncludeLockedRestoreAsync(
+        string root, SoftwareDevelopmentOutcome candidate, CancellationToken token)
+    {
+        var locks = new[] { "package-lock.json", "npm-shrinkwrap.json" };
+        if (!locks.Any(path => RepositoryPipeline.Resolve(root, path) != null) ||
+            !candidate.ChangedFiles.Any(path => locks.Contains(path, StringComparer.Ordinal)) &&
+            !(candidate.FindingResolutions is { Count: > 0 } &&
+              candidate.Validations.Any(v => v.Command.TrimStart().StartsWith("npm ", StringComparison.Ordinal)))) return candidate;
+        using var package = await ReadPackageAsync(root, token);
+        if (package?.RootElement is not { ValueKind: JsonValueKind.Object } manifest ||
+            DeclaredManager(manifest, root) != "npm") return candidate;
+
+        var restore = candidate.Validations.FirstOrDefault(v =>
+            v.Command.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries) is ["npm", "ci", ..]);
+        return candidate with { Validations = [restore ?? new("npm ci --no-audit --no-fund", false, -1),
+            .. candidate.Validations.Where(v => v != restore)] };
+    }
+
     internal static string? DeclaredManager(JsonElement manifest, string root)
     {
         if (manifest.TryGetProperty("packageManager", out var value) && value.ValueKind == JsonValueKind.String &&

@@ -15,6 +15,7 @@ internal sealed class BrowserSubmission(string root, WorkspaceValidation validat
         candidate = candidate with { Validations = [.. candidate.Validations,
             .. requiredPackageChecks.Where(command => !submitted.Contains(command))
                 .Select(command => new SoftwareDevelopmentValidation(command, false, -1))] };
+        candidate = await PlannedVerification.IncludeLockedRestoreAsync(root, candidate, token);
         if (timeoutRepair is { } repair && candidate.Validations.Any(v => v.Command.Trim() == repair.Command) &&
             WorkspaceValidation.SourceFingerprint(root) == repair.Source &&
             !validation.Summary(root).Validations.Any(v => v.Command == repair.Command && v.Succeeded && v.ExitCode == 0))

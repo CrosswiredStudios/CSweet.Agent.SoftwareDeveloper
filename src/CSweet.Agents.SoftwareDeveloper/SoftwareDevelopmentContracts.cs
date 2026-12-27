@@ -47,6 +47,7 @@ public sealed record FindingResolution(
     public string? RegressionCommand { get; init; }
     public string? FailureDiagnostic { get; init; }
     public string? NegativeControlCommand { get; init; }
+    public string[]? FixtureArguments { get; init; }
 }
 
 public sealed record SoftwareDevelopmentValidation(

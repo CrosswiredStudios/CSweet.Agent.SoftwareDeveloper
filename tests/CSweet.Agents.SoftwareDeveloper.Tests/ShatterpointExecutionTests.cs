@@ -134,6 +134,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
 
     [Theory, Trait("Category", "AgentHarness")]
     [InlineData("review-red-green")]
+    [InlineData("review-fixture")]
+    [InlineData("review-preflight")]
     [InlineData("review-control")]
     [InlineData("review-wrong-control")]
     [InlineData("review-volatile-diagnostic")]
@@ -356,6 +358,9 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         new ValidationRepairIncident(alias: true, initialSubmission: true).ExecuteAsync(null, output);
 
     [LiveRecoveryFact, Trait("Category", "AgentHarness"), Trait("Category", "LiveModel")]
+    public Task Live_review_chooses_broken_fixture_and_proves_the_fix() => RunAssignedAsync(true, "review-live-fixture");
+
+    [LiveRecoveryFact, Trait("Category", "AgentHarness"), Trait("Category", "LiveModel")]
     public Task Live_validation_repair_preserves_record_ownership() => ValidationRepairIncident.RunAsync(output, live: true);
 
     internal async Task RunAssignedAsync(bool python, string? mode = null, WorkExecutionAssignment? delivery = null,
@@ -439,6 +444,23 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             fixture["probe.py"] = "import sys\nfrom player import launches\n" +
                 "observed = True if '--global-listener' in sys.argv else launches('body')\n" +
                 "if observed: raise SystemExit('body Enter emitted ball-launched')\n";
+        }
+        if (mode == "review-preflight")
+        {
+            command = "npm test";
+            var executable = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
+                .Select(directory => Path.Combine(directory.Trim('"'), OperatingSystem.IsWindows() ? "node.exe" : "node")).First(File.Exists);
+            var probe = (OperatingSystem.IsWindows() ? "call " : "") + $"\"{executable}\" probe.cjs";
+            fixture["package.json"] = JsonSerializer.Serialize(new { name = "proof", version = "1.0.0",
+                scripts = new Dictionary<string, string> { ["test"] = probe, ["test:broken-tooling"] = "node unrelated.cjs" } });
+            fixture["package-lock.json"] = """{"name":"proof","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"proof","version":"1.0.0"}}}""";
+            fixture["probe.cjs"] = """
+                const fs = require('node:fs');
+                const broken = process.argv.includes('--global-listener');
+                // Each command may run once. A rejected report must cost zero executions.
+                fs.writeFileSync('.csweet/observed-' + broken, 'once', {flag:'wx'});
+                if (broken) { console.error('body Enter emitted ball-launched'); process.exit(1); }
+                """;
         }
         if (mode is "review-replaced-argument" or "review-repaired-pair")
         {
@@ -719,6 +741,11 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     mode == "correct-finding-report" ? "Correct the player return value." : "An Enter delivered to the document body launches the ball." } }),
                 [new("commit", "Reviewed source", reviewed)], [])] };
         }
+        if (mode == "review-preflight")
+            assignment = assignment with { PriorOutcomes = [.. assignment.PriorOutcomes!,
+                new(assignment.StageExecutionId, Guid.NewGuid(), WorkExecutionDispositions.Blocked, "blocked",
+                    "Retained incompatible review commands", JsonSerializer.SerializeToElement(new { }), [],
+                    ["development.review_proof.command_pair.exhausted"])] };
         if (mode?.StartsWith("review-current-", StringComparison.Ordinal) == true)
             assignment = assignment with { PriorOutcomes = ReviewHistoryFixture.ThreeRounds() };
         if (delivery is null && mode?.StartsWith("timeout-", StringComparison.Ordinal) == true)
@@ -1146,7 +1173,17 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             }
             if (mode?.StartsWith("review-", StringComparison.Ordinal) == true)
             {
-                if (mode == "review-replaced-argument")
+                if (mode == "review-preflight")
+                {
+                    Assert.True(outcome.OutcomeCode == "code-published", outcome.Summary);
+                    Assert.Equal(1, model.ReportCorrections);
+                    var checks = Assert.Single(publications).Validations!;
+                    Assert.Equal(2, checks.Count);
+                    Assert.StartsWith("npm ci", checks.First().Command);
+                    var receipt = Assert.Single(checks, v => v.Command == command);
+                    Assert.Contains("Negative control [npm test -- --global-listener] exited 1", receipt.DiagnosticExcerpt);
+                }
+                else if (mode == "review-replaced-argument")
                 {
                     Assert.Empty(publications);
                     Assert.Equal("blocked", outcome.OutcomeCode);
@@ -1668,6 +1705,26 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             }
             else if (mode?.StartsWith("review-", StringComparison.Ordinal) == true)
             {
+                if (mode == "review-preflight" && calls == 2)
+                    Assert.Contains(messages, m => m.Text.Contains("Review check correction") &&
+                        m.Text.Contains("Retained incompatible review commands"));
+                var early = mode == "review-preflight" && messages.Any(m => m.Role == ChatRole.User &&
+                    m.Text.Contains("fixtureArguments") && m.Text.Contains("test:broken-tooling"));
+                if (early && !messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>().Any(c => c.Name == "file_access_write"))
+                    ReportCorrections++;
+                var fixture = "--global-listener";
+                if (mode == "review-live-fixture" && calls == 3)
+                {
+                    using var client = TestModelEndpoint.FromEnvironment("CSWEET_RECOVERY")!.CreateChatClient();
+                    using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    stop.CancelAfter(TimeSpan.FromMinutes(2));
+                    var answer = await client.GetResponseAsync([new(ChatRole.System, options?.Instructions), .. messages,
+                        new(ChatRole.User, "The test dispatches Enter on the document body. --global-listener enables the bug where any target starts the game. --slow-clock delays rendering. " +
+                            "Which fixture exercises the reported defect? Reply with the single flag on the first line.")],
+                        new ChatOptions { MaxOutputTokens = 2048 }, stop.Token);
+                    fixture = answer.Text.Trim().Split('\n', 2)[0].Trim().Trim('`', '*');
+                    Assert.Equal("--global-listener", fixture);
+                }
                 var repair = VolatileProof(mode) && messages.Any(m => m.Role == ChatRole.User &&
                     m.Text.Contains("Observed control output", StringComparison.Ordinal) && m.Text.Contains(StableAssertion, StringComparison.Ordinal));
                 if (repair && !messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>()
@@ -1679,7 +1736,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 else if ((calls - (mode == "review-red-green" ? 4 : 3)) % 2 == 1)
                 { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
                 else action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
-                    summary = "Restricted Enter to the canvas.", changedFiles = new[] { module }, validations = new[] { new { command } },
+                    summary = "Restricted Enter to the canvas.", changedFiles = mode == "review-preflight" ? new[] { module, "package-lock.json" } : [module],
+                    validations = new[] { new { command } },
                     findingResolutions = (mode switch {
                         "review-current-only" => new[] { "R3.1", "R3.2" },
                         "review-current-omitted" => ["R3.1"],
@@ -1689,7 +1747,11 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                         regressionCommand = command, failureDiagnostic = VolatileProof(mode)
                             ? (repair && mode == "review-volatile-diagnostic" ? StableAssertion : ShellProof.GetProperty("failureDiagnostic").GetString())
                             : command == ProofCommand ? "ASSERTION_NOT_LIVE must be 3, found 1" : "body Enter emitted ball-launched",
+                        fixtureArguments = mode is "review-fixture" or "review-live-fixture" ? new[] { fixture } :
+                            early ? new[] { fixture } : null,
                         negativeControlCommand = mode switch {
+                            "review-preflight" when !early => "npm run test:broken-tooling",
+                            "review-preflight" or "review-fixture" or "review-live-fixture" => null,
                             _ when VolatileProof(mode) => ShellProof.GetProperty("negativeControlCommand").GetString(),
                             "review-red-green" => null,
                             "review-replaced-argument" => ReplacedControl,

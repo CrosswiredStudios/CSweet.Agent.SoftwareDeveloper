@@ -63,6 +63,9 @@ internal static class ImplementationOutcomeReader
                     !FindingResolutionKinds.IsKnown(x.Resolution) || string.IsNullOrWhiteSpace(x.Evidence)))
                 throw new ImplementationOutcomeException(
                     "The completion report findingResolutions entries each require a findingId, a resolution of fixed, already-resolved, disputed or needs-decision, and evidence.");
+            var checks = outcome.Validations.ToList();
+            resolutions = resolutions.Select(r => ExpandFixture(r, checks)).ToArray();
+            outcome = outcome with { Validations = checks };
             var green = outcome.Validations.Select(v => v.Command.Trim()).ToHashSet(StringComparer.Ordinal);
             var misplaced = resolutions.Where(r => r.Resolution == FindingResolutionKinds.Fixed &&
                 r.NegativeControlCommand is { } control && green.Contains(control.Trim())).ToArray();
@@ -82,5 +85,28 @@ internal static class ImplementationOutcomeReader
 
         File.Delete(path);
         return outcome;
+    }
+
+    private static FindingResolution ExpandFixture(FindingResolution finding, List<SoftwareDevelopmentValidation> checks)
+    {
+        if (finding.FixtureArguments is not { } args) return finding;
+        var command = finding.RegressionCommand?.Trim();
+        // Accept literal argv tokens only. Keep existing explicit controls for older workers.
+        if (finding.Resolution != FindingResolutionKinds.Fixed ||
+            command is null || !WorkspaceValidation.IsStandalone(command) || args.Length is 0 or > 32 ||
+            args.Any(arg => string.IsNullOrWhiteSpace(arg) || arg.Length > 256 ||
+                arg.Any(c => !char.IsAsciiLetterOrDigit(c) && !"._-/:=,".Contains(c))))
+            throw new ImplementationOutcomeException($"{finding.FindingId}: supply one regressionCommand and literal fixtureArguments without a second command.");
+        // npm consumes option flags unless separated from the script arguments.
+        var words = command.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+        var separator = words is ["npm", "test", ..] or ["npm", "run", _, ..] &&
+            !words.Contains("--") && args[0] != "--" ? " -- " : " ";
+        var control = command + separator + string.Join(" ", args);
+        if (finding.NegativeControlCommand is { } legacy && legacy.Trim() != control)
+            throw new ImplementationOutcomeException($"{finding.FindingId}: the old control disagrees with the composed test. Supply fixtureArguments only.");
+        if (!WorkspaceValidation.IsStandalone(control))
+            throw new ImplementationOutcomeException($"{finding.FindingId}: the composed control must be one bounded, standalone check.");
+        if (!checks.Any(c => c.Command.Trim() == command)) checks.Add(new(command, false, -1));
+        return finding with { RegressionCommand = command, NegativeControlCommand = control, FixtureArguments = null };
     }
 }

@@ -123,6 +123,7 @@ internal sealed class WorkspaceValidation
         Func<SoftwareDevelopmentOutcome, CancellationToken, Task<SoftwareDevelopmentOutcome>>? verifyCandidate = null)
     {
         var controlCorrectionOffered = false;
+        IReadOnlyList<ReviewCommandPair> lastRejected = [];
         for (var pass = 0; ; pass++)
         {
             token.ThrowIfCancellationRequested();
@@ -131,10 +132,15 @@ internal sealed class WorkspaceValidation
                 pass == 2 || controlCorrectionOffered ||
                 DevelopmentDiagnostics.MissingToolDecision(outcome, "current ticket") is not null)
                 return outcome;
+            // A repeated incompatible pairing needs a different test design. A third
+            // pass over the same plan cannot change that relationship.
+            if (outcome.InvalidReviewPairs.Count > 0 && outcome.InvalidReviewPairs.SequenceEqual(lastRejected))
+                return outcome;
+            lastRejected = outcome.InvalidReviewPairs;
             var verified = outcome;
             controlCorrectionOffered = verified.UnprovenFixes.Count > 0;
             outcome = await repair(verified, token);
-            foreach (var finding in verified.UnprovenFixes)
+            foreach (var finding in verified.UnprovenFixes.Concat(lastRejected.Select(p => p.FindingId)))
             {
                 if (outcome.FindingResolutions?.Any(r => r.FindingId == finding &&
                     r.Resolution is FindingResolutionKinds.Fixed or FindingResolutionKinds.NeedsDecision) == true) continue;
