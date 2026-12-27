@@ -286,7 +286,7 @@ Development is blocked: {headline}
         return $"Please {string.Join(" and ", steps)}. Then retry the ticket so I can run the checks again.";
     }
 
-    private static string ValidationTechnicalDetails(IEnumerable<SoftwareDevelopmentValidation> failed, bool markdown = true) =>
+    internal static string ValidationTechnicalDetails(IEnumerable<SoftwareDevelopmentValidation> failed, bool markdown = true) =>
         "### Technical details" + Environment.NewLine + Environment.NewLine +
         string.Join(Environment.NewLine, failed.Take(20).Select(x =>
             $"- [{FailureKind(x)}] {BlockerExcerpt(x.Command, 300, markdown)} exited {x.ExitCode}: {BlockerExcerpt(x.DiagnosticExcerpt ?? "No diagnostic excerpt.", 600, markdown)}"));

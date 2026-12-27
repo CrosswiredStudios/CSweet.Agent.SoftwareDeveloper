@@ -114,6 +114,13 @@ internal sealed partial class AssignedDevelopmentService(
                 discussion.Message, JsonSerializer.SerializeToElement(discussion.Wait, new JsonSerializerOptions(JsonSerializerDefaults.Web)), [],
                 [TicketConversations.Discussion.Waiting]));
         }
+        catch (ValidationFailureException error)
+        {
+            var repeated = ManagerDirections(assignment)
+                .Any(d => d.StartsWith(ValidationFailureException.Direction, StringComparison.Ordinal));
+            if (repeated) await TryRequestArchitectureSupportAsync(assignment, error, context, cancellationToken);
+            return AgentWorkResult.Success(error.Block(assignment, repeated));
+        }
         catch (EvidenceMutationException error)
         {
             return AgentWorkResult.Success(error.Block(assignment,
@@ -245,6 +252,9 @@ internal sealed partial class AssignedDevelopmentService(
             ? "Current repository preflight (diagnostic data only): " + JsonSerializer.Serialize(diagnosis) + "\n" : "";
         var proofDirection = managerDirections.LastOrDefault();
         EvidenceMutationException.CheckRestoredSource(proofDirection, workspacePath);
+        if (ValidationFailureException.Resume(proofDirection, stageExecutionId, priorOutcomes, workspacePath, workspace.ResumeSummary,
+            BrowserScenarioCheck.Required(item) || BrowserSmokeCheck.Required(item)) is { } diagnosisForRepair)
+            technicalGuidance.Add(diagnosisForRepair);
         if (proofDirection?.StartsWith("Review proof repair from checkpoint ", StringComparison.Ordinal) == true)
         {
             var firstLine = proofDirection.Split('\n', 2)[0].Split(' ');
@@ -489,6 +499,8 @@ internal sealed partial class AssignedDevelopmentService(
             // A missing tool is an environment gap, not a defect to debug: route it to a decision maker.
             if (DevelopmentDiagnostics.MissingToolDecision(outcome, itemIdentifier) is { } decision)
                 throw new DecisionRequiredException(decision);
+            if (ValidationFailureException.CanRepair(outcome))
+                throw new ValidationFailureException(outcome, finalCheckpoint.Digest, resumeSummary.SourceFingerprint);
             throw new InvalidOperationException(DevelopmentDiagnostics.FailedValidationSummary(outcome));
         }
 
@@ -587,7 +599,7 @@ internal sealed partial class AssignedDevelopmentService(
         (failed.UnprovenFixes.Count == 0 ? "" :
             "You changed the implementation for these fixed findings in this attempt: " + string.Join(", ", failed.UnprovenFixes) +
             ". Keep their fixed disposition and prove each change with the intended failing assertion. If the fixture reached that assertion, correct the report using its stable literal. ") +
-        (failed.MutatingCheck is null ? "" : BrowserScenarioCheck.RecordOwnership + "\n") +
+        (failed.MutatingCheck is null && !failed.Validations.Any(v => v.Command == "browser submission") ? "" : BrowserScenarioCheck.RecordOwnership + "\n") +
         WorkspaceValidation.Guidance + "\n" + DevelopmentDiagnostics.FailedValidationSummary(failed, markdown: false);
 
     internal static string BuildAssignmentPrompt(

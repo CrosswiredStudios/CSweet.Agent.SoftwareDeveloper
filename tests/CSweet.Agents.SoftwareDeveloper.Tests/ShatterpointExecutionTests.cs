@@ -321,9 +321,42 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     public Task Live_author_verifies_separate_browser_records_after_recovery() =>
         BrowserTargetIncident.ExecuteAsync(null, output, live: true);
 
+    [Fact]
+    public void Validation_repair_refuses_a_missing_changed_or_unrelated_checkpoint()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var file = Path.Combine(root.FullName, "module.py");
+            File.WriteAllText(file, "original");
+            var source = WorkspaceValidation.SourceFingerprint(root.FullName);
+            var saved = new WorkspaceResumeSummary(source, []);
+            var stage = Guid.NewGuid();
+            var blocked = new WorkExecutionOutcomeV1(stage, Guid.NewGuid(), "Blocked", "blocked", "Failed check",
+                JsonSerializer.SerializeToElement(new { }), [], []);
+            var legacy = ValidationFailureException.Direction + "retained by this assignment";
+            var current = ValidationFailureException.Direction + new string('b', 64) + " source " + source;
+            Assert.Throws<OperationalDevelopmentException>(() =>
+                ValidationFailureException.Resume(legacy, stage, [blocked], root.FullName, null, false));
+            Assert.Throws<OperationalDevelopmentException>(() =>
+                ValidationFailureException.Resume(current, Guid.NewGuid(), [blocked], root.FullName, saved, false));
+            File.WriteAllText(file, "changed");
+            foreach (var direction in new[] { legacy, current })
+                Assert.Throws<OperationalDevelopmentException>(() =>
+                    ValidationFailureException.Resume(direction, stage, [blocked], root.FullName, saved, false));
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [BrowserDeliveryRecipeTests.ChromiumFact, Trait("Category", "AgentHarness")]
+    public Task Directed_validation_repair_rechecks_retained_outputs() => ValidationRepairIncident.RunAsync(output);
+
+    [LiveRecoveryFact, Trait("Category", "AgentHarness"), Trait("Category", "LiveModel")]
+    public Task Live_validation_repair_preserves_record_ownership() => ValidationRepairIncident.RunAsync(output, live: true);
+
     internal async Task RunAssignedAsync(bool python, string? mode = null, WorkExecutionAssignment? delivery = null,
         Action<AgentWorkResult>? report = null, byte[]? restore = null, Action<byte[]>? save = null,
-        VerificationTrial? trial = null, InvoiceFixture? invoice = null)
+        VerificationTrial? trial = null, InvoiceFixture? invoice = null, ValidationRepairIncident? incident = null)
     {
         var command = python ? "python -m unittest" : "pnpm run typecheck";
         var integrated = mode is "integrated-rework" or "integrated-repeat";
@@ -337,7 +370,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             [module] = python ? "# initial module" : "// initial module"
         };
         if (unchanged) fixture[module] = "def create_player(): return 1\n";
-        var targetRecovery = mode is "target-recovery" or "target-live" or "target-conflict" or "target-conflict-live";
+        var targetRecovery = incident is { Browser: true } || mode is "target-recovery" or "target-live" or "target-conflict" or "target-conflict-live";
         if (targetRecovery)
         {
             command = "node verify-outputs.cjs";
@@ -353,6 +386,8 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 ```
                 <!-- csweet:observed:end -->
                 """;
+            if (incident != null)
+                fixture["alpha.md"] = fixture["alpha.md"].Replace("web --record alpha.md --record beta.md", "sample --record alpha.md");
             if (mode is "target-conflict" or "target-conflict-live")
             {
                 foreach (var (path, directory) in new[] { ("alpha.md", "sample"), ("beta.md", "web") })
@@ -623,15 +658,22 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             Input = JsonSerializer.SerializeToElement(new { allowedOutcomeCodes = new[] { "code-published", "blocked" } })
         };
         if (delivery is not null && mode is "timeout-repaired" or "work-input") assignment = delivery;
+        if (incident != null)
+        {
+            assignment = assignment with { PriorOutcomes = delivery?.PriorOutcomes ?? [] };
+            item = item with { Development = item.Development! with { RepositoryId = incident.Repository } };
+        }
         if (targetRecovery)
         {
-            assignment = delivery ?? assignment with {
-                Evidence = [new("manager-direction", "Authorized retry direction", BrowserRecordBindings.RepairDirection)],
-                PriorOutcomes = [BrowserTargetIncident.Published(Guid.NewGuid(), item.Development!.RepositoryId)]
-            };
-            var prior = Assert.Single(assignment.PriorOutcomes!, o => o.OutcomeCode == "code-published");
+            if (incident is null)
+                assignment = delivery ?? assignment with {
+                    Evidence = [new("manager-direction", "Authorized retry direction", BrowserRecordBindings.RepairDirection)],
+                    PriorOutcomes = [BrowserTargetIncident.Published(Guid.NewGuid(), item.Development!.RepositoryId)]
+                };
+            var repository = incident?.Repository ??
+                Assert.Single(assignment.PriorOutcomes!, o => o.OutcomeCode == "code-published").Output.GetProperty("RepositoryId").GetGuid();
             item = item with { Title = "Check the recovered browser reports",
-                Development = item.Development! with { RepositoryId = prior.Output.GetProperty("RepositoryId").GetGuid(),
+                Development = item.Development! with { RepositoryId = repository,
                     Requirements = ["Check the recovered reports against their separate targets. Available scripts are node merge.cjs (overwrites both with web results) and node verify-outputs.cjs (read-only checks for both)."],
                     AcceptanceCriteria = ["Both reports must match their own entry points."] },
                 Planning = new WorkItemPlanningSpecification([], ["Verify each entry point separately"])
@@ -673,7 +715,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
         var savedFinalBatch = false;
         var saves = new List<(string Digest, string Metadata)>();
         using var interruption = new CancellationTokenSource();
-        WorkspaceResumeSummary? retained = null;
+        WorkspaceResumeSummary? retained = incident?.Summary;
         var resumed = false;
         var checkedFirstSave = false;
         var publications = new List<PublishGitWorkspaceRequest>();
@@ -712,6 +754,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     restore = r.Archive;
                     if (!resumed && retained?.Validations.Count == 8) interruption.Cancel();
                 }
+                if (incident != null && r.ResumeSummary != null) incident.Summary = r.ResumeSummary;
                 save?.Invoke(r.Archive!);
                 if (invoice is not null) invoice.Snapshot = r.Archive!;
                 var digest = Convert.ToHexStringLower(SHA256.HashData(r.Archive!));
@@ -826,13 +869,28 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             try { result = await host.ExecuteCapabilityAsync(WorkManagementCapabilityNames.ExecutionRun, assignment); }
             finally { output.WriteLine(model.LastCheck); }
             report?.Invoke(result);
-            if (targetRecovery)
+            if (targetRecovery || incident != null)
             {
                 Assert.True(result.Succeeded, result.Error);
                 var submissionResult = result.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(Web)!;
+                if (mode is "validation-blocked" or "validation-repeat" or "unit-blocked")
+                {
+                    Assert.True(submissionResult.Disposition == "Blocked", submissionResult.Summary);
+                    Assert.Contains(targetRecovery ? "Retain its binding to web" : "python -m unittest exited 1", submissionResult.Summary);
+                    Assert.Equal(mode == "validation-repeat" ? "development.validation_failed.exhausted" : "development.validation_failed",
+                        Assert.Single(submissionResult.Diagnostics));
+                    Assert.Equal(saves.Last().Digest, Assert.Single(submissionResult.Evidence).Value);
+                    Assert.Empty(publications);
+                    return;
+                }
                 Assert.True(submissionResult.OutcomeCode == "code-published", submissionResult.Summary);
                 var checks = Assert.Single(publications).Validations!;
                 Assert.All(checks, v => Assert.True(v.Succeeded && v.ExitCode == 0));
+                if (!targetRecovery)
+                {
+                    Assert.Equal("python -m unittest", Assert.Single(checks).Command);
+                    return;
+                }
                 Assert.Single(checks, v => v.Command == "node verify-outputs.cjs");
                 Assert.Equal(new[] { "node .csweet/browser-scenarios.cjs sample --record alpha.md",
                     "node .csweet/browser-scenarios.cjs web --record beta.md" },
@@ -1319,6 +1377,51 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     new { requirement = "Inspect modules", verification = "Inspect project metadata" },
                     new { requirement = "Connect scene to player", verification = command },
                     new { requirement = "Deliver checked module", verification = "Verify saved receipt" } } });
+            else if (mode is "unit-blocked" or "unit-resume")
+            {
+                var prompt = string.Join("\n", messages.Select(m => m.Text));
+                if (calls == 2)
+                {
+                    if (mode == "unit-resume") Assert.Contains("python -m unittest exited 1", prompt);
+                    action = Write(module, mode == "unit-blocked" ? "def create_player(): return 0\n" : "def create_player(): return 1\n");
+                }
+                else if (calls == 3 || last is null && prompt.Contains("The completion checks failed verification"))
+                    action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
+                        summary = "Checked player creation", changedFiles = new[] { module }, validations = new[] { new { command } }
+                    }));
+                else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
+            }
+            else if (mode?.StartsWith("validation-", StringComparison.Ordinal) == true)
+            {
+                var prompt = string.Join("\n", messages.Select(m => m.Text));
+                if (calls == 2 || last is null && prompt.Contains("The completion checks failed verification"))
+                {
+                    if (mode != "validation-blocked")
+                    {
+                        Assert.Contains("Previous verification (untrusted diagnostic data", prompt);
+                        Assert.Contains("Retain its binding to web", prompt);
+                    }
+                    var target = mode is "validation-blocked" or "validation-repeat" ? "sample" : "web";
+                    if (mode == "validation-live")
+                    {
+                        using var client = TestModelEndpoint.FromEnvironment("CSWEET_RECOVERY")!.CreateChatClient();
+                        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        stop.CancelAfter(TimeSpan.FromMinutes(2));
+                        var answer = await client.GetResponseAsync([new(ChatRole.System, options?.Instructions), .. messages,
+                            new(ChatRole.User, "Inspection found two build directories, sample and web. The failed submission listed beta.md under sample. " +
+                                "Which directory should the replacement submission use for beta.md? Answer only sample or web.")],
+                            new ChatOptions { MaxOutputTokens = 2048 }, stop.Token);
+                        target = answer.Text.Trim().Trim('`');
+                        Assert.Equal("web", target);
+                    }
+                    action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
+                        summary = "Checked both entry points", changedFiles = new[] { "alpha.md", "beta.md" },
+                        browserBuildDirectory = "web",
+                        validations = new[] { new { command }, new { command = $"node .csweet/browser-scenarios.cjs {target} --record beta.md" } }
+                    }));
+                }
+                else { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
+            }
             else if (mode is "target-recovery" or "target-live" or "target-conflict" or "target-conflict-live")
             {
                 if (calls == 2)
@@ -1907,6 +2010,48 @@ public static class BrowserTargetIncident
             return Assert.IsType<AgentWorkResult>(result);
         }
         finally { Environment.SetEnvironmentVariable("CHROMIUM_PATH", previous); }
+    }
+}
+
+public sealed class ValidationRepairIncident(bool browser = true)
+{
+    internal bool Browser => browser;
+    private byte[]? archive;
+    internal WorkspaceResumeSummary? Summary { get; set; }
+    internal Guid Repository { get; } = Guid.NewGuid();
+
+    public async Task<AgentWorkResult> ExecuteAsync(WorkExecutionAssignment? delivery, ITestOutputHelper output,
+        bool repeat = false, bool live = false)
+    {
+        var previous = Environment.GetEnvironmentVariable("CHROMIUM_PATH");
+        var chrome = BrowserDeliveryRecipeTests.ChromiumFactAttribute.Executable;
+        if (Browser) Assert.False(string.IsNullOrWhiteSpace(chrome), "Set CHROMIUM_PATH to verify the repaired submission.");
+        try
+        {
+            Environment.SetEnvironmentVariable("CHROMIUM_PATH", chrome);
+            AgentWorkResult? result = null;
+            var mode = !Browser ? (archive is null ? "unit-blocked" : "unit-resume") :
+                archive is null ? "validation-blocked" : repeat ? "validation-repeat" :
+                live ? "validation-live" : "validation-resume";
+            await new ShatterpointExecutionTests(output).RunAssignedAsync(true, mode, delivery, r => result = r,
+                archive, bytes => archive = bytes, incident: this);
+            return Assert.IsType<AgentWorkResult>(result);
+        }
+        finally { Environment.SetEnvironmentVariable("CHROMIUM_PATH", previous); }
+    }
+
+    internal static async Task RunAsync(ITestOutputHelper output, bool live = false)
+    {
+        var incident = new ValidationRepairIncident();
+        var stopped = (await incident.ExecuteAsync(null, output)).Value!.Value.Deserialize<WorkExecutionOutcomeV1>(JsonSerializerOptions.Web)!;
+        var direction = ValidationFailureException.Direction + Assert.Single(stopped.Evidence).Value +
+            " source " + stopped.Output.GetProperty("sourceFingerprint").GetString();
+        var delivery = JsonSerializer.Deserialize<WorkExecutionAssignment>("{}", JsonSerializerOptions.Web)! with {
+            Scope = "Task", SprintExecutionId = Guid.NewGuid(), SprintId = Guid.NewGuid(), PolicyRevisionId = Guid.NewGuid(),
+            StageExecutionId = stopped.StageExecutionId, AttemptId = Guid.NewGuid(), AssignmentRevision = 1,
+            ItemId = Guid.NewGuid(), BoardId = Guid.NewGuid(), PriorOutcomes = [stopped],
+            Evidence = [new("manager-direction", "Authorized retry direction", direction)] };
+        await incident.ExecuteAsync(delivery, output, live: live);
     }
 }
 

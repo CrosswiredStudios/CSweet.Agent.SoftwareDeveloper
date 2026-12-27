@@ -13,7 +13,9 @@ public sealed class DependencyFailureTests
     [InlineData(1, "Expected score to increase", "application-validation-failed")]
     public void InfrastructureFailuresRemainDistinctFromApplicationDefects(int exitCode, string diagnostic, string kind)
     {
-        Assert.Equal(kind, DevelopmentDiagnostics.FailureKind(new("npm test", false, exitCode, diagnostic)));
+        var check = new SoftwareDevelopmentValidation("npm test", false, exitCode, diagnostic);
+        Assert.Equal(kind, DevelopmentDiagnostics.FailureKind(check));
+        Assert.Equal(kind == "application-validation-failed", ValidationFailureException.CanRepair(new("Checked", [], [check])));
     }
 
     [Theory]
