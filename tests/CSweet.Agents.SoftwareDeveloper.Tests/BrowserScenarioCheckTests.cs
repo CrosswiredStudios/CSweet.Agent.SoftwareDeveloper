@@ -11,6 +11,41 @@ namespace CSweet.Agents.SoftwareDeveloper.Tests;
 public sealed class BrowserScenarioCheckTests
 {
     [Fact]
+    public void Feature_build_id_must_have_one_distinct_unambiguous_site_and_unique_scenarios()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var pipeline = Path.Combine(root.CreateSubdirectory(".csweet").FullName, "pipeline.json");
+            var declarations = root.CreateSubdirectory("tests/browser-scenarios").FullName;
+            var target = root.CreateSubdirectory("out/docs");
+            File.WriteAllText(Path.Combine(target.FullName, "index.html"), "docs");
+            const string plan = """{"version":1,"steps":[],"software":[],"outputs":[{"id":"preview","kind":"static-site","path":"out/docs"}]}""";
+            const string feature = """{"build":"preview","record":"report.md","id":"docs","checks":["page"],"events":["loaded"]}""";
+            File.WriteAllText(Path.Combine(declarations, "a.json"), feature);
+            string Target()
+            {
+                var targets = new List<string>();
+                BrowserFeatureIndex.Read(root.FullName).Register((directory, _) => targets.Add(directory));
+                return Assert.Single(targets);
+            }
+            Assert.Equal("preview", Target());
+            File.WriteAllText(pipeline, plan.Replace("static-site", "file"));
+            Assert.Equal("preview", Target());
+            File.WriteAllText(pipeline, plan.Replace("out/docs", "../docs"));
+            Assert.Equal("preview", Target());
+            File.WriteAllText(pipeline, plan);
+            Assert.Equal("out/docs", Target());
+            File.WriteAllText(Path.Combine(declarations, "b.json"), feature.Replace("preview", "out/docs"));
+            Assert.Throws<ArgumentException>(() => BrowserFeatureIndex.Read(root.FullName));
+            File.Delete(Path.Combine(declarations, "b.json"));
+            File.WriteAllText(Path.Combine(root.CreateSubdirectory("preview").FullName, "index.html"), "other");
+            Assert.Throws<ArgumentException>(() => BrowserFeatureIndex.Read(root.FullName));
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
     public void Feature_declarations_extend_one_capture_without_rewriting_it_or_ignoring_missing_events()
     {
         var root = Directory.CreateTempSubdirectory().FullName;

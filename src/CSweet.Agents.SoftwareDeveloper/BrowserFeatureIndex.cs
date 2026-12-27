@@ -11,7 +11,8 @@ internal sealed class BrowserFeatureIndex
         one SDK capture per build. Avoid a central list of IDs, fixed total check counts, per-feature copies
         of the full report and hand-edited snapshots. For extensible records add one tests/browser-scenarios/*.json
         per feature, e.g. {"build":"site","record":"observations.md","id":"checkout","checks":["total matches"],"events":["total"]}.
-        Use real repository paths and exact required check names and event types. The agent discovers these files
+        The feature build may name the static-site output ID or its directory. Use the physical output path
+        for browser commands and reports. Use exact required check names and event types. The agent discovers these files
         at submission, matches them against the fresh SDK capture and reports each scenario separately. Additions
         must preserve all earlier checks. Where existing scripts hardcode scenario totals, migrate their expectations
         to feature declarations and generic read-only checks, preserving negative controls and custom assertions.
@@ -22,7 +23,9 @@ internal sealed class BrowserFeatureIndex
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
         { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow };
 
-    internal static BrowserFeatureIndex Read(string root)
+    internal bool UsesOutputId { get; private set; }
+
+    internal static BrowserFeatureIndex Read(string root, BrowserOutput? output = null)
     {
         var index = new BrowserFeatureIndex();
         var directory = root;
@@ -46,8 +49,12 @@ internal sealed class BrowserFeatureIndex
             if (entry is not { Id.Length: > 0 and <= 128, Record.Length: > 0, Build.Length: > 0 } ||
                 string.IsNullOrWhiteSpace(entry.Id) || entry.Id.Any(char.IsControl) || !Names(entry.Checks) || !Names(entry.Events) ||
                 !Canonical(entry.Record) || entry.Build != "." && !Canonical(entry.Build) ||
-                !entry.Record.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ||
-                index.contracts.Any(c => BrowserRecordBindings.Paths.Equals(entry.Build, c.Build) && c.Id == entry.Id))
+                !entry.Record.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException(error);
+            var build = (output ??= new BrowserOutput(root)).Resolve(entry.Build);
+            index.UsesOutputId |= build != entry.Build;
+            entry = entry with { Build = build };
+            if (index.contracts.Any(c => BrowserRecordBindings.Paths.Equals(entry.Build, c.Build) && c.Id == entry.Id))
                 throw new ArgumentException(error);
             BrowserScenarios.Command(entry.Build, [entry.Record]);
             index.contracts.Add(entry);

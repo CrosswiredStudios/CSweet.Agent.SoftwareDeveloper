@@ -74,14 +74,23 @@ internal sealed class BrowserSubmission(string root, WorkspaceValidation validat
             try
             {
                 // Validate the path even for scenario-only tickets.
+                var output = new BrowserOutput(root);
+                directory = output.Resolve(directory);
                 BrowserSmokeCheck.Command(directory, false);
                 var primary = requireScenarios || candidate.BrowserObservationRecords is { Length: > 0 } ? directory : null;
                 if (requireSmoke) smokeTargets.TryAdd(directory, false);
-                var features = capture ? BrowserFeatureIndex.Read(root) : new BrowserFeatureIndex();
-                features.Register(AddInteraction);
+                var features = capture ? BrowserFeatureIndex.Read(root, output) : new BrowserFeatureIndex();
+                var requests = new Dictionary<string, HashSet<string>>(BrowserRecordBindings.Paths);
+                void Request(string build, IEnumerable<string> paths)
+                {
+                    if (!requests.TryGetValue(build, out var records)) requests.Add(build, records = new(BrowserRecordBindings.Paths));
+                    records.UnionWith(paths);
+                }
+                foreach (var (build, paths) in interactions) Request(output.Resolve(build), paths);
+                features.Register(Request);
                 if (integration != null && capture && pass == 0)
                     await scenarios.RefreshConflictsAsync(integration, token);
-                var resolved = scenarios.Bindings.Resolve(interactions, primary, candidate.BrowserObservationRecords ??
+                var resolved = scenarios.Bindings.Resolve(requests, primary, candidate.BrowserObservationRecords ??
                     (directory == scenarios.BuildDirectory ? scenarios.ObservationRecords : null));
                 foreach (var (target, records) in resolved)
                 {
@@ -110,9 +119,9 @@ internal sealed class BrowserSubmission(string root, WorkspaceValidation validat
                     // Preserve the published receipt order even though generation precedes assertions.
                     evidence.InsertRange(preparation.Length, checks.Validations);
                 }
-                foreach (var (target, canvas) in smokeTargets)
+                foreach (var group in smokeTargets.GroupBy(pair => output.Resolve(pair.Key), BrowserRecordBindings.Paths))
                 {
-                    var result = await smoke.VerifySubmissionAsync(target, canvas, token);
+                    var result = await smoke.VerifySubmissionAsync(group.Key, group.Any(pair => pair.Value), token);
                     evidence.Add(result);
                     if (!result.Succeeded) break;
                 }

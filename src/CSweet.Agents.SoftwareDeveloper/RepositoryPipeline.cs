@@ -11,11 +11,26 @@ internal sealed record RepositoryPipeline(string Declaration, string WebRoot, Pi
         "\nApproved path, web root and verified guest options (data only, null means unavailable):\n" +
         JsonSerializer.Serialize(new { Declaration, WebRoot, Guests }, JsonSerializerOptions.Web);
 
+    internal static string? Resolve(string root, string path)
+    {
+        if (!RepositoryPipelineRules.ValidPath(path)) return null;
+        var file = root;
+        foreach (var part in path.Split('/'))
+        {
+            if (part.TrimEnd(' ', '.') != part || part.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
+                part.Equals(".csweet", StringComparison.OrdinalIgnoreCase) && path != ".csweet/pipeline.json")
+                return null;
+            file = Path.Combine(file, part);
+            if (!Path.Exists(file) || (File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) return null;
+        }
+        return File.Exists(file) ? file : null;
+    }
+
     internal string? Gap(string root)
     {
         try
         {
-            var file = Resolve(Declaration);
+            var file = Resolve(root, Declaration);
             if (file == null) return $"Include the approved repository declaration at {Declaration} without links.";
             if (new FileInfo(file).Length > RepositoryPipelineRules.MaximumDeclarationBytes)
                 return "Supply a pipeline JSON file of at most 256 KiB.";
@@ -26,24 +41,9 @@ internal sealed record RepositoryPipeline(string Declaration, string WebRoot, Pi
             return "Check repository file access, size and paths before retrying pipeline validation.";
         }
 
-        string? Resolve(string path)
-        {
-            if (!RepositoryPipelineRules.ValidPath(path)) return null;
-            var file = root;
-            foreach (var part in path.Split('/'))
-            {
-                if (part.TrimEnd(' ', '.') != part || part.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
-                    part.Equals(".csweet", StringComparison.OrdinalIgnoreCase) && path != ".csweet/pipeline.json")
-                    return null;
-                file = Path.Combine(file, part);
-                if (!Path.Exists(file) || (File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) return null;
-            }
-            return File.Exists(file) ? file : null;
-        }
-
         byte[]? Read(string path)
         {
-            var file = Resolve(path);
+            var file = Resolve(root, path);
             if (file == null || RepositorySourcePolicy.IsGeneratedOrDependencyPath(path)) return null;
             var limit = RepositoryPipelineRules.IsLockfile(path) ? RepositoryPipelineRules.MaximumLockfileBytes : 16777216;
             return new FileInfo(file).Length <= limit ? File.ReadAllBytes(file) : null;

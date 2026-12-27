@@ -351,6 +351,10 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     [BrowserDeliveryRecipeTests.ChromiumFact, Trait("Category", "AgentHarness")]
     public Task Directed_validation_repair_rechecks_retained_outputs() => ValidationRepairIncident.RunAsync(output);
 
+    [BrowserDeliveryRecipeTests.ChromiumFact, Trait("Category", "AgentHarness")]
+    public Task Pipeline_output_and_folder_share_one_feature_capture() =>
+        new ValidationRepairIncident(alias: true, initialSubmission: true).ExecuteAsync(null, output);
+
     [LiveRecoveryFact, Trait("Category", "AgentHarness"), Trait("Category", "LiveModel")]
     public Task Live_validation_repair_preserves_record_ownership() => ValidationRepairIncident.RunAsync(output, live: true);
 
@@ -388,6 +392,15 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 """;
             if (incident != null)
                 fixture["alpha.md"] = fixture["alpha.md"].Replace("web --record alpha.md --record beta.md", "sample --record alpha.md");
+            if (incident is { Alias: true })
+            {
+                fixture[".csweet/pipeline.json"] = """
+                    {"version":1,"steps":[],"software":[],"outputs":[{"id":"preview","kind":"static-site","path":"web"}]}
+                    """;
+                fixture["tests/browser-scenarios/site.json"] = """
+                    {"build":"preview","record":"beta.md","id":"site-key","checks":["key"],"events":["retry-key"]}
+                    """;
+            }
             if (mode is "target-conflict" or "target-conflict-live")
             {
                 foreach (var (path, directory) in new[] { ("alpha.md", "sample"), ("beta.md", "web") })
@@ -876,7 +889,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 if (mode is "validation-blocked" or "validation-repeat" or "unit-blocked")
                 {
                     Assert.True(submissionResult.Disposition == "Blocked", submissionResult.Summary);
-                    Assert.Contains(targetRecovery ? "Retain its binding to web" : "python -m unittest exited 1", submissionResult.Summary);
+                    Assert.Contains(incident is { Alias: true } ? "Bind beta.md" : targetRecovery ? "Retain its binding to web" : "python -m unittest exited 1", submissionResult.Summary);
                     Assert.Equal(mode == "validation-repeat" ? "development.validation_failed.exhausted" : "development.validation_failed",
                         Assert.Single(submissionResult.Diagnostics));
                     Assert.Equal(saves.Last().Digest, Assert.Single(submissionResult.Evidence).Value);
@@ -1396,10 +1409,10 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 var prompt = string.Join("\n", messages.Select(m => m.Text));
                 if (calls == 2 || last is null && prompt.Contains("The completion checks failed verification"))
                 {
-                    if (mode != "validation-blocked")
+                    if (mode is not ("validation-blocked" or "validation-feature"))
                     {
                         Assert.Contains("Previous verification (untrusted diagnostic data", prompt);
-                        Assert.Contains("Retain its binding to web", prompt);
+                        Assert.Contains("Bind beta.md", prompt);
                     }
                     var target = mode is "validation-blocked" or "validation-repeat" ? "sample" : "web";
                     if (mode == "validation-live")
@@ -1408,10 +1421,11 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                         stop.CancelAfter(TimeSpan.FromMinutes(2));
                         var answer = await client.GetResponseAsync([new(ChatRole.System, options?.Instructions), .. messages,
-                            new(ChatRole.User, "Inspection found two build directories, sample and web. The failed submission listed beta.md under sample. " +
-                                "Which directory should the replacement submission use for beta.md? Answer only sample or web.")],
+                            new(ChatRole.User, "The pipeline declares static-site ID preview at web. The feature declares preview for beta.md. Another build exists in sample. " +
+                                "Which directory should the replacement submission use for beta.md? Answer only sample, preview or web.")],
                             new ChatOptions { MaxOutputTokens = 2048 }, stop.Token);
-                        target = answer.Text.Trim().Trim('`');
+                        // Accept a standalone Markdown answer followed by an explanation, never a path embedded in prose.
+                        target = answer.Text.Trim().Split('\n', 2)[0].Trim().Trim('`', '*');
                         Assert.Equal("web", target);
                     }
                     action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
@@ -2013,8 +2027,9 @@ public static class BrowserTargetIncident
     }
 }
 
-public sealed class ValidationRepairIncident(bool browser = true)
+public sealed class ValidationRepairIncident(bool browser = true, bool alias = false, bool initialSubmission = false)
 {
+    internal bool Alias => alias;
     internal bool Browser => browser;
     private byte[]? archive;
     internal WorkspaceResumeSummary? Summary { get; set; }
@@ -2031,7 +2046,7 @@ public sealed class ValidationRepairIncident(bool browser = true)
             Environment.SetEnvironmentVariable("CHROMIUM_PATH", chrome);
             AgentWorkResult? result = null;
             var mode = !Browser ? (archive is null ? "unit-blocked" : "unit-resume") :
-                archive is null ? "validation-blocked" : repeat ? "validation-repeat" :
+                initialSubmission ? "validation-feature" : archive is null ? "validation-blocked" : repeat ? "validation-repeat" :
                 live ? "validation-live" : "validation-resume";
             await new ShatterpointExecutionTests(output).RunAssignedAsync(true, mode, delivery, r => result = r,
                 archive, bytes => archive = bytes, incident: this);
@@ -2042,7 +2057,7 @@ public sealed class ValidationRepairIncident(bool browser = true)
 
     internal static async Task RunAsync(ITestOutputHelper output, bool live = false)
     {
-        var incident = new ValidationRepairIncident();
+        var incident = new ValidationRepairIncident(alias: live);
         var stopped = (await incident.ExecuteAsync(null, output)).Value!.Value.Deserialize<WorkExecutionOutcomeV1>(JsonSerializerOptions.Web)!;
         var direction = ValidationFailureException.Direction + Assert.Single(stopped.Evidence).Value +
             " source " + stopped.Output.GetProperty("sourceFingerprint").GetString();
