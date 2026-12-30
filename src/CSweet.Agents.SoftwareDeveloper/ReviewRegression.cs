@@ -48,7 +48,7 @@ internal static class ReviewRegression
                     Fail("Run and include regressionCommand in validations for the exact behavior under review.");
                     continue;
                 }
-                if (answer.Resolution != FindingResolutionKinds.Fixed) continue;
+                if (!answer.RequiresRegressionProof) continue;
                 var message = answer.FailureDiagnostic?.Trim();
                 if (message is not { Length: >= 4 and <= 512 })
                 {
@@ -88,7 +88,7 @@ internal static class ReviewRegression
             {
                 var id = finding.Id;
                 var answer = candidate.FindingResolutions!.Single(r => r.FindingId == id);
-                if (answer.Resolution != FindingResolutionKinds.Fixed) continue;
+                if (!answer.RequiresRegressionProof) continue;
                 var command = answer.RegressionCommand!.Trim();
                 var index = checks.FindIndex(c => c.Command.Trim() == command);
                 var message = answer.FailureDiagnostic!.Trim();

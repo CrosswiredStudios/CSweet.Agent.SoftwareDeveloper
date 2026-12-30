@@ -19,6 +19,15 @@ public sealed class AssignedBrowserEnvironmentCollection;
 [Collection("Assigned browser environment")]
 public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
 {
+    public static async Task<(WorkExecutionOutcomeV1 Outcome, byte[] Archive)> PublishRetainedFixtureAsync(ITestOutputHelper log)
+    {
+        AgentWorkResult? result = null;
+        byte[]? snapshot = null;
+        await new ShatterpointExecutionTests(log).RunAssignedAsync(true, "review-retained-fixture",
+            report: reply => result = reply, save: bytes => snapshot = bytes);
+        Assert.NotNull(snapshot);
+        return (result!.Value!.Value.Deserialize<WorkExecutionOutcomeV1>(JsonSerializerOptions.Web)!, snapshot);
+    }
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
     private static T Empty<T>() => JsonSerializer.Deserialize<T>("{}", Web)!;
 
@@ -135,6 +144,7 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
     [Theory, Trait("Category", "AgentHarness")]
     [InlineData("review-red-green")]
     [InlineData("review-fixture")]
+    [InlineData("review-retained-fixture")]
     [InlineData("review-preflight")]
     [InlineData("review-control")]
     [InlineData("review-wrong-control")]
@@ -444,6 +454,20 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
             fixture["probe.py"] = "import sys\nfrom player import launches\n" +
                 "observed = True if '--global-listener' in sys.argv else launches('body')\n" +
                 "if observed: raise SystemExit('body Enter emitted ball-launched')\n";
+        }
+        if (mode == "review-retained-fixture")
+        {
+            command = "node scripts/verify-docblock-accuracy.mjs";
+            fixture["restart.txt"] = "Four registration and dispatch sites.\n";
+            fixture["scripts/verify-docblock-accuracy.mjs"] = """
+                import { readFileSync } from 'node:fs';
+                const doc = process.argv.includes('--stale-restart-docstring')
+                    ? 'Three registration and dispatch sites.\n' : readFileSync('restart.txt', 'utf8');
+                if (doc !== 'Four registration and dispatch sites.\n') {
+                    console.error('restart test docstring misrepresents harness wiring');
+                    process.exit(1);
+                }
+                """;
         }
         if (mode == "review-preflight")
         {
@@ -1208,6 +1232,15 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                     if (VolatileProof(mode)) Assert.Equal(1, model.ReportCorrections);
                     if (mode == "review-volatile-relabeled") Assert.Contains("relabeled", outcome.Summary);
                 }
+                else if (mode == "review-retained-fixture")
+                {
+                    Assert.True(outcome.OutcomeCode == "code-published", outcome.Summary);
+                    var receipt = Assert.Single(Assert.Single(publications).Validations!, v => v.Command == command);
+                    Assert.True(receipt.Succeeded);
+                    Assert.Contains("--stale-restart-docstring] exited 1", receipt.DiagnosticExcerpt);
+                    Assert.Contains("restart test docstring misrepresents harness wiring", receipt.DiagnosticExcerpt);
+                    Assert.Equal(0, model.ReportCorrections);
+                }
                 else if (VolatileProof(mode))
                 {
                     Assert.Equal("code-published", outcome.OutcomeCode);
@@ -1737,21 +1770,22 @@ public sealed class ShatterpointExecutionTests(ITestOutputHelper output)
                 { yield return new(ChatRole.Assistant, "Submitted"); yield break; }
                 else action = Write(".csweet/outcome.json", JsonSerializer.Serialize(new {
                     summary = "Restricted Enter to the canvas.", changedFiles = mode == "review-preflight" ? new[] { module, "package-lock.json" } : [module],
-                    validations = new[] { new { command } },
+                    validations = new[] { new { command = mode == "review-retained-fixture" ? "python probe.py" : command } },
                     findingResolutions = (mode switch {
                         "review-current-only" => new[] { "R3.1", "R3.2" },
                         "review-current-omitted" => ["R3.1"],
                         "review-current-first-omitted" => ["R3.2"],
                         _ => ["R1.1"]
-                    }).Select(id => new { findingId = id, resolution = repair && mode == "review-volatile-relabeled" ? "already-resolved" : "fixed", evidence = "Checked body and canvas input.",
-                        regressionCommand = command, failureDiagnostic = VolatileProof(mode)
+                    }).Select(id => new { findingId = id, resolution = mode == "review-retained-fixture" || repair && mode == "review-volatile-relabeled" ? "already-resolved" : "fixed", evidence = "Checked body and canvas input.",
+                        regressionCommand = command, failureDiagnostic = mode == "review-retained-fixture" ? "restart test docstring misrepresents harness wiring" : VolatileProof(mode)
                             ? (repair && mode == "review-volatile-diagnostic" ? StableAssertion : ShellProof.GetProperty("failureDiagnostic").GetString())
                             : command == ProofCommand ? "ASSERTION_NOT_LIVE must be 3, found 1" : "body Enter emitted ball-launched",
-                        fixtureArguments = mode is "review-fixture" or "review-live-fixture" ? new[] { fixture } :
+                        fixtureArguments = mode == "review-retained-fixture" ? new[] { "--stale-restart-docstring" } :
+                            mode is "review-fixture" or "review-live-fixture" ? new[] { fixture } :
                             early ? new[] { fixture } : null,
                         negativeControlCommand = mode switch {
                             "review-preflight" when !early => "npm run test:broken-tooling",
-                            "review-preflight" or "review-fixture" or "review-live-fixture" => null,
+                            "review-preflight" or "review-fixture" or "review-live-fixture" or "review-retained-fixture" => null,
                             _ when VolatileProof(mode) => ShellProof.GetProperty("negativeControlCommand").GetString(),
                             "review-red-green" => null,
                             "review-replaced-argument" => ReplacedControl,
