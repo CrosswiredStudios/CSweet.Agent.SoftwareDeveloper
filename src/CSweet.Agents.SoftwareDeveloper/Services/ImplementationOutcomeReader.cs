@@ -67,7 +67,7 @@ internal static class ImplementationOutcomeReader
             resolutions = resolutions.Select(r => ExpandFixture(r, checks)).ToArray();
             outcome = outcome with { Validations = checks };
             var green = outcome.Validations.Select(v => v.Command.Trim()).ToHashSet(StringComparer.Ordinal);
-            var misplaced = resolutions.Where(r => r.Resolution == FindingResolutionKinds.Fixed &&
+            var misplaced = resolutions.Where(r => r.RequiresRegressionProof &&
                 r.NegativeControlCommand is { } control && green.Contains(control.Trim())).ToArray();
             if (misplaced.Length > 0)
                 throw new ImplementationOutcomeException("Expected-failure controls go only in findingResolutions[].negativeControlCommand. " +
@@ -92,8 +92,9 @@ internal static class ImplementationOutcomeReader
         if (finding.FixtureArguments is not { } args) return finding;
         var command = finding.RegressionCommand?.Trim();
         // Accept literal argv tokens only. Keep existing explicit controls for older workers.
-        if (finding.Resolution != FindingResolutionKinds.Fixed ||
-            command is null || !WorkspaceValidation.IsStandalone(command) || args.Length is 0 or > 32 ||
+        if (finding.Resolution is not (FindingResolutionKinds.Fixed or FindingResolutionKinds.AlreadyResolved))
+            throw new ImplementationOutcomeException($"{finding.FindingId}: omit fixtureArguments for a disputed finding or a decision request.");
+        if (command is null || !WorkspaceValidation.IsStandalone(command) || args.Length is 0 or > 32 ||
             args.Any(arg => string.IsNullOrWhiteSpace(arg) || arg.Length > 256 ||
                 arg.Any(c => !char.IsAsciiLetterOrDigit(c) && !"._-/:=,".Contains(c))))
             throw new ImplementationOutcomeException($"{finding.FindingId}: supply one regressionCommand and literal fixtureArguments without a second command.");
@@ -107,6 +108,6 @@ internal static class ImplementationOutcomeReader
         if (!WorkspaceValidation.IsStandalone(control))
             throw new ImplementationOutcomeException($"{finding.FindingId}: the composed control must be one bounded, standalone check.");
         if (!checks.Any(c => c.Command.Trim() == command)) checks.Add(new(command, false, -1));
-        return finding with { RegressionCommand = command, NegativeControlCommand = control, FixtureArguments = null };
+        return finding with { RegressionCommand = command, NegativeControlCommand = control, FixtureArguments = null, ExpandedFixture = true };
     }
 }

@@ -48,6 +48,11 @@ public sealed record FindingResolution(
     public string? FailureDiagnostic { get; init; }
     public string? NegativeControlCommand { get; init; }
     public string[]? FixtureArguments { get; init; }
+
+    // A finding may already be resolved on the retained base. An offered
+    // control still has to prove the assertion without claiming a new edit.
+    internal bool ExpandedFixture { get; init; }
+    internal bool RequiresRegressionProof => Resolution == FindingResolutionKinds.Fixed || ExpandedFixture;
 }
 
 public sealed record SoftwareDevelopmentValidation(

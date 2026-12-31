@@ -154,7 +154,10 @@ public sealed class ReviewFeedbackTests
     [InlineData("$(other)")]
     [InlineData("")]
     [InlineData("--broken\nother")]
-    public async Task Fixture_arguments_cannot_change_shell_structure(string argument)
+    [InlineData("--broken;echo", "already-resolved")]
+    [InlineData("--broken", "disputed")]
+    [InlineData("--broken", "needs-decision")]
+    public async Task Fixture_arguments_cannot_change_shell_structure(string argument, string resolution = "fixed")
     {
         var root = Directory.CreateTempSubdirectory();
         try
@@ -162,7 +165,7 @@ public sealed class ReviewFeedbackTests
             Directory.CreateDirectory(Path.Combine(root.FullName, ".csweet"));
             var report = new { summary = "Verify", changedFiles = new[] { "rule.txt" },
                 validations = new[] { new { command = "node check.cjs" } },
-                findingResolutions = new[] { new { findingId = "R1.1", resolution = "fixed", evidence = "Check",
+                findingResolutions = new[] { new { findingId = "R1.1", resolution, evidence = "Check",
                     regressionCommand = "node check.cjs", fixtureArguments = new[] { argument }, failureDiagnostic = "empty entry accepted" } } };
             await File.WriteAllTextAsync(Path.Combine(root.FullName, ".csweet", "outcome.json"), JsonSerializer.Serialize(report));
             var error = await Assert.ThrowsAsync<ImplementationOutcomeException>(() => ImplementationOutcomeReader.ReadAsync(root.FullName, default));
